@@ -12,3 +12,4 @@ pyyaml
 pandas
 streamlit
 pytest
+httpx
