@@ -1,0 +1,25 @@
+# Virtual environment
+.venv/
+
+# Secrets
+.env
+
+# Python-generated files
+__pycache__/
+*.pyc
+*.egg-info/
+
+# Testing
+.pytest_cache/
+
+# Local database
+*.db
+*.db-shm
+*.db-wal
+
+# macOS
+.DS_Store
+
+# IDE
+.vscode/
+.idea/

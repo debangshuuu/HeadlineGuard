@@ -1,0 +1,14 @@
+openai
+pydantic>=2
+pydantic-settings
+python-dotenv
+tenacity
+feedparser
+trafilatura
+requests
+rapidfuzz
+ddgs
+pyyaml
+pandas
+streamlit
+pytest
