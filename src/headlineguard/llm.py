@@ -9,7 +9,9 @@ from openai import (
     APIStatusError,
 )
 
-from pydantic import BaseModel, Field
+from typing import TypeVar
+
+from pydantic import BaseModel, Field, ValidationError
 
 from tenacity import (
     Retrying,
@@ -22,6 +24,7 @@ from headlineguard.config import Settings, get_settings
 
 
 logger = logging.getLogger(__name__)
+ModelT = TypeVar("ModelT", bound=BaseModel)
 
 
 # Custom exceptions
@@ -162,6 +165,92 @@ class LLMClient:
             ) from error
 
         return self._parse_response(response)
+
+    def json_call(
+        self,
+        model: str,
+        system: str,
+        user: str,
+        schema: type[ModelT],
+    ) -> ModelT:
+        """Request structured JSON and validate it against a schema."""
+
+        schema_json = json.dumps(
+            schema.model_json_schema(),
+            ensure_ascii=False,
+        )
+
+        messages = [
+            {
+                "role": "system",
+                "content": (
+                    system
+                    + "\n\nReturn only a valid JSON object "
+                    "matching this schema:\n"
+                    + schema_json
+                ),
+            },
+            {
+                "role": "user",
+                "content": user,
+            },
+        ]
+
+        for attempt in range(2):
+            response = self.chat(
+                model=model,
+                messages=messages,
+                json_mode=True,
+            )
+
+            raw_content = response.content or ""
+            content = self._strip_code_fences(raw_content)
+
+            try:
+                return schema.model_validate_json(content)
+
+            except ValidationError as error:
+                if attempt == 1:
+                    raise LLMJSONError(
+                        "LLM returned invalid JSON after one repair attempt"
+                    ) from error
+
+                logger.warning(
+                    "Invalid structured response; requesting repair"
+                )
+
+                messages = [
+                    *messages,
+                    {
+                        "role": "assistant",
+                        "content": raw_content,
+                    },
+                    {
+                        "role": "user",
+                        "content": (
+                            "Your previous response failed validation.\n"
+                            f"Validation errors:\n{error}\n\n"
+                            "Correct the errors and return only "
+                            "a valid JSON object matching the schema."
+                        ),
+                    },
+                ]
+
+        raise LLMJSONError("JSON validation failed")
+
+    @staticmethod
+    def _strip_code_fences(content: str) -> str:
+        """Remove surrounding Markdown code fences from JSON."""
+
+        content = content.strip()
+
+        if content.startswith("```") and content.endswith("```"):
+            lines = content.splitlines()
+
+            if len(lines) >= 3:
+                return "\n".join(lines[1:-1]).strip()
+
+        return content
 
     @staticmethod
     def _parse_response(response) -> LLMResponse:
