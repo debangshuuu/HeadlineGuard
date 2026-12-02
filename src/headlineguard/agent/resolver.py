@@ -1,9 +1,9 @@
 
 import json
-
+import re
 from collections.abc import Callable
 from dataclasses import dataclass, field
-from typing import Protocol
+from typing import Literal, Protocol
 
 from pydantic import ValidationError
 
@@ -36,6 +36,12 @@ class ResolverToolBox(Protocol):
 
 EventCallback = Callable[[Event], None]
 
+ExhaustionReason = Literal[
+    "tool_budget",
+    "turn_limit",
+    "both",
+]
+
 @dataclass
 class ResolverState:
     """Mutable state for one ongoing investigation."""
@@ -65,6 +71,7 @@ class ResolverResult:
     llm_turns: int
     budget_exhausted: bool
     state: ResolverState
+    exhaustion_reason: ExhaustionReason | None = None
 
 def submit_verdict_schema() -> dict:
     """Expose the Verdict model as an LLM-callable tool."""
@@ -205,14 +212,259 @@ def _collect_evidence(
 
     walk(result)
 
+def _normalize_text(value: str) -> str:
+    """Normalize text for conservative word comparisons."""
+
+    return " ".join(
+        re.findall(
+            r"[^\W_]+",
+            value.casefold(),
+        )
+    )
+
+
+def _normalize_company(value: str) -> str:
+    """Normalize company names without removing meaningful words."""
+
+    words = _normalize_text(value).split()
+
+    while words and words[-1] in {
+        "limited",
+        "ltd",
+    }:
+        words.pop()
+
+    return " ".join(words)
+
+
+def _contains_phrase(text: str, phrase: str) -> bool:
+    """Check for a complete normalized phrase."""
+
+    normalized_text = _normalize_text(text)
+    normalized_phrase = _normalize_text(phrase)
+
+    if not normalized_phrase:
+        return False
+
+    return (
+        f" {normalized_phrase} "
+        in f" {normalized_text} "
+    )
+
+
+def _observed_listings(
+    state: ResolverState,
+) -> list[dict]:
+    """Retrieve actual listing records observed during this run."""
+
+    matches = []
+
+    for observation in state.observations:
+        if observation["tool"] != "lookup_listing":
+            continue
+
+        result = observation["result"]
+
+        for match in result.get("matches", []):
+            if isinstance(match, dict):
+                matches.append(match)
+
+    return matches
+
+
+def _has_matching_listing(
+    verdict: Verdict,
+    state: ResolverState,
+) -> bool:
+    """Require company, ticker and exchange in the same record."""
+
+    if not all([
+        verdict.company_name,
+        verdict.ticker,
+        verdict.exchange,
+    ]):
+        return False
+
+    for match in _observed_listings(state):
+        symbol = match.get("symbol")
+        company = match.get("company_name")
+        exchange = match.get("exchange")
+
+        if not isinstance(symbol, str):
+            continue
+
+        if not isinstance(company, str):
+            continue
+
+        if (
+            symbol.strip().upper()
+            == verdict.ticker.strip().upper()
+            and _normalize_company(company)
+            == _normalize_company(verdict.company_name)
+            and exchange == verdict.exchange
+        ):
+            return True
+
+    return False
+
+
+def _is_direct_company_reference(
+    headline: Headline,
+    extraction: Extraction,
+    verdict: Verdict,
+) -> bool:
+    """Recognize a directly named company."""
+
+    mention = extraction.primary_company_mention
+
+    if (
+        extraction.mention_kind != "company"
+        or not mention
+        or not verdict.company_name
+    ):
+        return False
+
+    company = _normalize_company(verdict.company_name)
+
+    return (
+        bool(company)
+        and _normalize_company(mention) == company
+        and _contains_phrase(headline.title, company)
+    )
+
+
+def _external_evidence(
+    state: ResolverState,
+) -> list[tuple[str, str]]:
+    """Collect source URLs and text from current-run observations."""
+
+    evidence = []
+
+    for observation in state.observations:
+        tool = observation["tool"]
+        result = observation["result"]
+
+        if tool == "search_web":
+            for item in result.get("results", []):
+                if not isinstance(item, dict):
+                    continue
+
+                url = item.get("url")
+
+                text = " ".join([
+                    str(item.get("title") or ""),
+                    str(item.get("snippet") or ""),
+                ])
+
+                if isinstance(url, str) and text.strip():
+                    evidence.append((url, text))
+
+        elif tool == "fetch_article":
+            if result.get("ok") is False:
+                continue
+
+            url = (
+                result.get("url")
+                or observation.get("args", {}).get("url")
+            )
+
+            text = " ".join([
+                str(result.get("title") or ""),
+                str(result.get("text") or ""),
+            ])
+
+            if isinstance(url, str) and text.strip():
+                evidence.append((url, text))
+
+    return evidence
+
+
+def _has_relationship_evidence(
+    verdict: Verdict,
+    extraction: Extraction,
+    state: ResolverState,
+) -> bool:
+    """Require cited external text mentioning the relevant entities."""
+
+    if (
+        not verdict.company_name
+        or not extraction.primary_company_mention
+    ):
+        return False
+
+    company = _normalize_company(verdict.company_name)
+
+    mention = extraction.primary_company_mention
+
+    for url, text in _external_evidence(state):
+        if url not in verdict.evidence_urls:
+            continue
+
+        if (
+            _contains_phrase(text, company)
+            and _contains_phrase(text, mention)
+        ):
+            return True
+
+    return False
+
+
+def _has_unlisted_evidence(
+    verdict: Verdict,
+    state: ResolverState,
+) -> bool:
+    """Require a cited source explicitly indicating unlisted status."""
+
+    if not verdict.company_name:
+        return False
+
+    company = _normalize_company(verdict.company_name)
+
+    indicators = (
+        "unlisted company",
+        "unlisted business",
+        "is unlisted",
+        "remains unlisted",
+        "not publicly listed",
+        "not listed",
+        "not publicly traded",
+        "privately held",
+        "privately owned",
+        "private limited company",
+    )
+
+    for url, text in _external_evidence(state):
+        if url not in verdict.evidence_urls:
+            continue
+
+        # Look for the company and listing-status claim
+        # within the same sentence-like segment.
+        segments = re.split(r"[.!?;\n]+", text)
+
+        for segment in segments:
+            if not _contains_phrase(segment, company):
+                continue
+
+            if any(
+                _contains_phrase(segment, indicator)
+                for indicator in indicators
+            ):
+                return True
+
+    return False
+
 
 def _verdict_errors(
     verdict: Verdict,
     state: ResolverState,
+    headline: Headline,
+    extraction: Extraction,
 ) -> list[str]:
-    """Check that verdict claims refer to observed data."""
+    """Check verdict claims against observed evidence."""
 
     errors = []
+
+    # 1. Reject invented ticker references.
 
     if verdict.ticker:
         if (
@@ -224,11 +476,23 @@ def _verdict_errors(
                 "listing or memory lookup."
             )
 
+    # 2. Reject invented evidence URLs.
+
+    external_urls = {
+        url
+        for url, _ in _external_evidence(state)
+    }
+
     for url in verdict.evidence_urls:
-        if url not in state.observed_urls:
+        if (
+            url not in state.observed_urls
+            and url not in external_urls
+        ):
             errors.append(
                 f"Evidence URL was not observed: {url}"
             )
+
+    # 3. Validate resolved company identity.
 
     if verdict.outcome == "resolved":
         if not verdict.company_name:
@@ -250,6 +514,82 @@ def _verdict_errors(
             errors.append(
                 "A resolved verdict requires a verified "
                 "business relationship."
+            )
+
+        if not _has_matching_listing(verdict, state):
+            errors.append(
+                "No observed listing matches the submitted "
+                "company, ticker and exchange."
+            )
+
+        direct_reference = _is_direct_company_reference(
+            headline,
+            extraction,
+            verdict,
+        )
+
+        relationship_evidence = _has_relationship_evidence(
+            verdict,
+            extraction,
+            state,
+        )
+
+        if not (
+            direct_reference
+            or relationship_evidence
+        ):
+            errors.append(
+                "The company relationship requires "
+                "supporting evidence from the current headline "
+                "or cited external sources."
+            )
+
+    # 4. Require affirmative evidence for unlisted companies.
+
+    elif verdict.outcome == "unlisted":
+        if not verdict.company_name:
+            errors.append(
+                "An unlisted verdict requires a company name."
+            )
+
+        if not verdict.link_verified:
+            errors.append(
+                "An unlisted verdict requires a verified "
+                "business relationship."
+            )
+
+        if verdict.ticker or verdict.exchange:
+            errors.append(
+                "An unlisted verdict must not include "
+                "a listed ticker or exchange."
+            )
+
+        direct_reference = _is_direct_company_reference(
+            headline,
+            extraction,
+            verdict,
+        )
+
+        relationship_evidence = _has_relationship_evidence(
+            verdict,
+            extraction,
+            state,
+        )
+
+        if not (
+            direct_reference
+            or relationship_evidence
+        ):
+            errors.append(
+                "The unlisted company is not sufficiently "
+                "connected to the current headline."
+            )
+
+        if not _has_unlisted_evidence(verdict, state):
+            errors.append(
+                "An unlisted verdict requires affirmative "
+                "external evidence of unlisted status. "
+                "Missing listing results are insufficient."
             )
 
     return errors
@@ -289,20 +629,47 @@ def _initial_messages(
         },
     ]
 
+def _get_exhaustion_reason(
+    state: ResolverState,
+) -> ExhaustionReason | None:
+    """Identify which execution limits have been reached."""
+
+    tool_exhausted = (
+        state.tool_limit is not None
+        and state.tools_used >= state.tool_limit
+    )
+
+    turn_exhausted = (
+        state.turn_limit is not None
+        and state.turns >= state.turn_limit
+    )
+
+    if tool_exhausted and turn_exhausted:
+        return "both"
+
+    if tool_exhausted:
+        return "tool_budget"
+
+    if turn_exhausted:
+        return "turn_limit"
+
+    return None
 
 def _finish(
     verdict: Verdict,
     state: ResolverState,
-    budget_exhausted: bool = False,
 ) -> ResolverResult:
-    """Package the investigation result."""
+    """Package the investigation result and execution status."""
+
+    exhaustion_reason = _get_exhaustion_reason(state)
 
     return ResolverResult(
         verdict=verdict,
         tool_calls=list(state.tool_calls),
         llm_turns=state.turns,
-        budget_exhausted=budget_exhausted,
+        budget_exhausted=exhaustion_reason is not None,
         state=state,
+        exhaustion_reason=exhaustion_reason,
     )
 
 def resolve(
@@ -470,6 +837,8 @@ def resolve(
                 errors = _verdict_errors(
                     verdict,
                     state,
+                    headline,
+                    extraction,
                 )
 
                 if errors:
@@ -567,6 +936,7 @@ def resolve(
                 state.observations.append({
                     "step": step,
                     "tool": call.name,
+                    "args": call.arguments,
                     "result": result,
                 })
 
@@ -589,28 +959,47 @@ def resolve(
             return _finish(
                 accepted_verdict,
                 state,
-                budget_exhausted=(
-                    state.tools_used >= state.tool_limit
-                ),
             )
         if force_submit:
             break
 
     # The model never submitted an acceptable verdict.
 
+    exhaustion_reason = _get_exhaustion_reason(state)
+
+    if exhaustion_reason == "both":
+        rationale = (
+            "Tool budget and resolver turn limit "
+            "exhausted without an acceptable verdict."
+        )
+
+    elif exhaustion_reason == "tool_budget":
+        rationale = (
+            "Tool budget exhausted without "
+            "an acceptable verdict."
+        )
+
+    elif exhaustion_reason == "turn_limit":
+        rationale = (
+            "Resolver turn limit exhausted without "
+            "an acceptable verdict."
+        )
+
+    else:
+        rationale = (
+            "Investigation ended without "
+            "an acceptable verdict."
+        )
+
     fallback = Verdict(
         outcome="unresolved",
         confidence=0.0,
-        rationale=(
-            "Execution budget exhausted without "
-            "an acceptable verdict."
-        ),
+        rationale=rationale,
     )
 
     return _finish(
         fallback,
         state,
-        budget_exhausted=True,
     )
 
 def revise(

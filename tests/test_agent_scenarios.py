@@ -474,3 +474,35 @@ def test_decision_json_roundtrip(context):
     )
 
     assert restored == original
+
+def test_inconsistent_individual_votes_prevent_signal(
+    context,
+):
+    install_successful_run(context)
+
+    context["voting"].return_value = VoteResult(
+        label="positive",
+        agree=2,
+        total=3,
+        votes=[
+            VoteItem(
+                model="model-a",
+                label="negative",
+            ),
+            VoteItem(
+                model="model-b",
+                label="negative",
+            ),
+            VoteItem(
+                model="model-c",
+                label="negative",
+            ),
+        ],
+        needs_review=False,
+    )
+
+    decision = run_pipeline(context)
+
+    assert decision.status == "held"
+    assert decision.reason_code == "NO_VOTE_MAJORITY"
+    assert decision.paper_action is None
