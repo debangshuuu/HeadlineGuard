@@ -25,7 +25,7 @@ def _names(db_path, kind):
 def _insert_decision(conn, headline="Reliance posts record profit"):
     cur = conn.execute(
         "INSERT INTO decisions (headline, outcome, record_json) VALUES (?, ?, ?)",
-        (headline, "hold", "{}"),
+        (headline, "resolved", "{}"),
     )
     return cur.lastrowid
 
@@ -82,6 +82,34 @@ def test_init_db_accepts_string_path(tmp_path):
     path = str(tmp_path / "string_path.db")
     init_db(path)
     assert "decisions" in _names(path, "table")
+
+
+def test_init_db_rejects_unsupported_version_and_preserves_it(db_path):
+    init_db(db_path)
+    with get_connection(db_path) as conn:
+        conn.execute("PRAGMA user_version = 2")
+
+    with pytest.raises(ValueError, match="Unsupported database schema version 2"):
+        init_db(db_path)
+
+    with get_connection(db_path) as conn:
+        version = conn.execute("PRAGMA user_version").fetchone()[0]
+    assert version == 2
+
+
+def test_init_db_rolls_back_on_schema_failure(db_path, monkeypatch):
+    monkeypatch.setattr(
+        "headlineguard.storage.db.SCHEMA_STATEMENTS",
+        ("CREATE TABLE partial (id INTEGER)", "THIS IS INVALID SQL"),
+    )
+
+    with pytest.raises(sqlite3.OperationalError):
+        init_db(db_path)
+
+    assert "partial" not in _names(db_path, "table")
+    with get_connection(db_path) as conn:
+        version = conn.execute("PRAGMA user_version").fetchone()[0]
+    assert version == 0
 
 
 # ---------- get_connection ----------
