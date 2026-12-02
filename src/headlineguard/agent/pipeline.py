@@ -702,6 +702,7 @@ def process_headline(
             settings=settings,
             budget_exhausted=result.budget_exhausted,
             use_reviewer=use_reviewer,
+            exhaustion_reason=result.exhaustion_reason,
         )
 
         # Enforce exchange identity in addition to

@@ -810,3 +810,66 @@ def test_actual_reviewer_triggers_evidence_revision(
     )
 
     context["reviewer"].assert_not_called()
+
+def test_pipeline_reports_turn_limit_exhaustion(
+    context,
+):
+    context["settings"] = (
+        context["settings"].model_copy(
+            update={
+                "max_agent_turns": 2,
+                "max_tool_calls": 4,
+            }
+        )
+    )
+
+    context["install_llm"]([
+        context["extraction_response"](),
+        lookup_response(),
+        LLMResponse(
+            content="Additional investigation required."
+        ),
+    ])
+
+    decision = run_pipeline(context)
+
+    assert decision.status == "held"
+    assert decision.reason_code == "TURN_LIMIT_EXHAUSTED"
+    assert decision.paper_action is None
+
+    assert decision.llm_turns == 2
+    assert len(decision.tool_calls) == 1
+
+    context["reviewer"].assert_not_called()
+    context["voting"].assert_not_called()
+
+
+def test_pipeline_reports_tool_budget_exhaustion(
+    context,
+):
+    context["settings"] = (
+        context["settings"].model_copy(
+            update={
+                "max_agent_turns": 4,
+                "max_tool_calls": 1,
+            }
+        )
+    )
+
+    context["install_llm"]([
+        context["extraction_response"](),
+        lookup_response(),
+        unresolved_response(),
+    ])
+
+    decision = run_pipeline(context)
+
+    assert decision.status == "held"
+    assert decision.reason_code == "TOOL_BUDGET_EXHAUSTED"
+    assert decision.paper_action is None
+
+    assert decision.llm_turns == 2
+    assert len(decision.tool_calls) == 1
+
+    context["reviewer"].assert_not_called()
+    context["voting"].assert_not_called()
