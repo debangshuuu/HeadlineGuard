@@ -99,27 +99,24 @@ def init_db(db_path: str | Path) -> None:
     path = Path(db_path)
     path.parent.mkdir(parents=True, exist_ok=True)
 
-    initialized = False
     with get_connection(path) as conn:
         # Execute DDL via conn.execute inside one explicit transaction rather than
         # executescript (which implicitly commits), so a failed setup rolls back.
         conn.execute("BEGIN IMMEDIATE")
         version = conn.execute("PRAGMA user_version").fetchone()[0]
-        if version == SCHEMA_VERSION:
-            return
-        if version != 0:
+        if version == 0:
+            for statement in SCHEMA_STATEMENTS:
+                conn.execute(statement)
+            # SCHEMA_VERSION is a constant integer, so formatting it in is safe.
+            conn.execute(f"PRAGMA user_version = {SCHEMA_VERSION}")
+        elif version != SCHEMA_VERSION:
             raise ValueError(
                 f"Unsupported database schema version {version}; "
                 f"expected 0 or {SCHEMA_VERSION}"
             )
-        for statement in SCHEMA_STATEMENTS:
-            conn.execute(statement)
-        # SCHEMA_VERSION is a constant integer, so formatting it in is safe.
-        conn.execute(f"PRAGMA user_version = {SCHEMA_VERSION}")
-        initialized = True
 
-    if initialized:
-        # WAL lets readers (the dashboard) work while a writer (the agent) writes.
-        # Set outside the transaction since SQLite forbids changing journal_mode inside one.
-        with get_connection(path) as conn:
-            conn.execute("PRAGMA journal_mode = WAL")
+    # WAL lets readers (the dashboard) work while a writer (the agent) writes.
+    # Set outside the transaction since SQLite forbids changing journal_mode inside one,
+    # and run for existing SCHEMA_VERSION databases too in case a prior WAL switch failed.
+    with get_connection(path) as conn:
+        conn.execute("PRAGMA journal_mode = WAL")

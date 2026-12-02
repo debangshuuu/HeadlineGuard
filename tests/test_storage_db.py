@@ -112,6 +112,18 @@ def test_init_db_rolls_back_on_schema_failure(db_path, monkeypatch):
     assert version == 0
 
 
+def test_init_db_enables_wal_for_existing_v1_database(db_path):
+    init_db(db_path)
+    with get_connection(db_path) as conn:
+        conn.execute("PRAGMA journal_mode = DELETE")
+        assert conn.execute("PRAGMA journal_mode").fetchone()[0].lower() == "delete"
+
+    init_db(db_path)
+
+    with get_connection(db_path) as conn:
+        assert conn.execute("PRAGMA journal_mode").fetchone()[0].lower() == "wal"
+
+
 # ---------- get_connection ----------
 
 def test_get_connection_enables_foreign_keys(db_path):
