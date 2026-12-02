@@ -3,7 +3,7 @@ import json
 
 from collections.abc import Callable
 from dataclasses import dataclass, field
-from typing import Protocol
+from typing import Literal, Protocol
 
 from pydantic import ValidationError
 
@@ -36,6 +36,12 @@ class ResolverToolBox(Protocol):
 
 EventCallback = Callable[[Event], None]
 
+ExhaustionReason = Literal[
+    "tool_budget",
+    "turn_limit",
+    "both",
+]
+
 @dataclass
 class ResolverState:
     """Mutable state for one ongoing investigation."""
@@ -65,6 +71,7 @@ class ResolverResult:
     llm_turns: int
     budget_exhausted: bool
     state: ResolverState
+    exhaustion_reason: ExhaustionReason | None = None
 
 def submit_verdict_schema() -> dict:
     """Expose the Verdict model as an LLM-callable tool."""
@@ -289,20 +296,47 @@ def _initial_messages(
         },
     ]
 
+def _get_exhaustion_reason(
+    state: ResolverState,
+) -> ExhaustionReason | None:
+    """Identify which execution limits have been reached."""
+
+    tool_exhausted = (
+        state.tool_limit is not None
+        and state.tools_used >= state.tool_limit
+    )
+
+    turn_exhausted = (
+        state.turn_limit is not None
+        and state.turns >= state.turn_limit
+    )
+
+    if tool_exhausted and turn_exhausted:
+        return "both"
+
+    if tool_exhausted:
+        return "tool_budget"
+
+    if turn_exhausted:
+        return "turn_limit"
+
+    return None
 
 def _finish(
     verdict: Verdict,
     state: ResolverState,
-    budget_exhausted: bool = False,
 ) -> ResolverResult:
-    """Package the investigation result."""
+    """Package the investigation result and execution status."""
+
+    exhaustion_reason = _get_exhaustion_reason(state)
 
     return ResolverResult(
         verdict=verdict,
         tool_calls=list(state.tool_calls),
         llm_turns=state.turns,
-        budget_exhausted=budget_exhausted,
+        budget_exhausted=exhaustion_reason is not None,
         state=state,
+        exhaustion_reason=exhaustion_reason,
     )
 
 def resolve(
@@ -588,28 +622,47 @@ def resolve(
             return _finish(
                 accepted_verdict,
                 state,
-                budget_exhausted=(
-                    state.tools_used >= state.tool_limit
-                ),
             )
         if force_submit:
             break
 
     # The model never submitted an acceptable verdict.
 
+    exhaustion_reason = _get_exhaustion_reason(state)
+
+    if exhaustion_reason == "both":
+        rationale = (
+            "Tool budget and resolver turn limit "
+            "exhausted without an acceptable verdict."
+        )
+
+    elif exhaustion_reason == "tool_budget":
+        rationale = (
+            "Tool budget exhausted without "
+            "an acceptable verdict."
+        )
+
+    elif exhaustion_reason == "turn_limit":
+        rationale = (
+            "Resolver turn limit exhausted without "
+            "an acceptable verdict."
+        )
+
+    else:
+        rationale = (
+            "Investigation ended without "
+            "an acceptable verdict."
+        )
+
     fallback = Verdict(
         outcome="unresolved",
         confidence=0.0,
-        rationale=(
-            "Execution budget exhausted without "
-            "an acceptable verdict."
-        ),
+        rationale=rationale,
     )
 
     return _finish(
         fallback,
         state,
-        budget_exhausted=True,
     )
 
 def revise(
