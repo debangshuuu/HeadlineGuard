@@ -47,9 +47,22 @@ def review_verdict(
         if call.ok and call.result_summary.strip()
     ]
 
-    if verdict.outcome in {"resolved", "unlisted"} and (
-        not successful_evidence or not verdict.evidence_urls
-    ):
+    nonblank_source_urls = [
+        url for url in verdict.evidence_urls if url.strip()
+    ]
+    missing_resolved_fields = verdict.outcome == "resolved" and (
+        not verdict.company_name
+        or not verdict.company_name.strip()
+        or not verdict.ticker
+        or not verdict.ticker.strip()
+        or verdict.exchange not in {"NSE", "BSE"}
+        or not nonblank_source_urls
+    )
+    missing_evidence = verdict.outcome in {"resolved", "unlisted"} and (
+        not successful_evidence or not nonblank_source_urls
+    )
+
+    if missing_resolved_fields or missing_evidence:
         return Review(
             verdict="fail",
             issues=[
@@ -66,7 +79,7 @@ def review_verdict(
         },
         "proposed_verdict": verdict.model_dump(mode="json"),
         "tool_evidence": [
-            call.model_dump(mode="json") for call in tool_calls
+            call.model_dump(mode="json") for call in successful_evidence
         ],
     }
 

@@ -106,6 +106,38 @@ def test_reviewer_receives_headline_verdict_and_tool_evidence():
     assert "reports the contract" in prompt
 
 
+def test_reviewer_prompt_includes_only_successful_tool_evidence():
+    successful_call = make_evidence()[0]
+    failed_call = ToolCallRecord(
+        step=2,
+        tool="lookup_listing",
+        args={"company": "Infosys Limited"},
+        ok=False,
+        result_summary="FAILED_RESULT_SHOULD_NOT_REACH_REVIEWER",
+        duration_ms=30,
+    )
+    fake = FakeLLMClient([make_review_response("pass")])
+
+    review_verdict(
+        Headline(id="headline-1", title="Infosys wins a contract"),
+        make_verdict(),
+        [successful_call, failed_call],
+        make_settings(),
+        fake,
+    )
+
+    prompt = fake.calls[0]["messages"][-1]["content"]
+    payload_text = prompt.split(
+        "Review this proposed verdict against the supplied headline and evidence:\n",
+        1,
+    )[1]
+    payload = json.loads(payload_text)
+    assert len(payload["tool_evidence"]) == 1
+    assert payload["tool_evidence"][0]["ok"] is True
+    assert "reports the contract" in prompt
+    assert "FAILED_RESULT_SHOULD_NOT_REACH_REVIEWER" not in prompt
+
+
 def test_resolved_proposal_without_evidence_fails_without_llm_call():
     fake = FakeLLMClient([])
 
@@ -119,6 +151,31 @@ def test_resolved_proposal_without_evidence_fails_without_llm_call():
 
     assert result.verdict == "fail"
     assert result.issues
+    assert fake.calls == []
+
+
+def test_incomplete_resolved_verdict_fails_without_llm_call():
+    incomplete = Verdict(
+        outcome="resolved",
+        company_name="  ",
+        ticker=None,
+        exchange=None,
+        link_verified=True,
+        confidence=0.92,
+        rationale="Incomplete listing details.",
+        evidence_urls=["   "],
+    )
+    fake = FakeLLMClient([])
+
+    result = review_verdict(
+        Headline(id="headline-1", title="Company announces results"),
+        incomplete,
+        make_evidence(),
+        make_settings(),
+        fake,
+    )
+
+    assert result.verdict == "fail"
     assert fake.calls == []
 
 
