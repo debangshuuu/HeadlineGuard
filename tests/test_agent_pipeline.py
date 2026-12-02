@@ -84,6 +84,9 @@ def context(monkeypatch):
         )
     )
 
+    real_reviewer = pipeline._review_verdict
+    real_voting = pipeline.vote_sentiment
+
     monkeypatch.setattr(
         pipeline,
         "_review_verdict",
@@ -126,6 +129,8 @@ def context(monkeypatch):
         "listings": listings,
         "reviewer": reviewer,
         "voting": voting,
+        "real_reviewer": real_reviewer,
+        "real_voting": real_voting,
         "install_llm": install_llm,
         "extraction_response": extraction_response,
     }
@@ -355,21 +360,31 @@ def test_reviewer_disabled_configuration(context):
     context["reviewer"].assert_not_called()
     context["memory"].remember.assert_not_called()
 
+def test_single_voter_configuration(
+    context,
+    monkeypatch,
+):
+    fake = install_successful_run(context)
 
-def test_single_voter_configuration(context):
-    install_successful_run(context)
+    single_voting = Mock(
+        return_value=VoteResult(
+            label="positive",
+            agree=1,
+            total=1,
+            votes=[
+                VoteItem(
+                    model="voter-a",
+                    label="positive",
+                )
+            ],
+            needs_review=False,
+        )
+    )
 
-    context["voting"].return_value = VoteResult(
-        label="positive",
-        agree=1,
-        total=1,
-        votes=[
-            VoteItem(
-                model="voter-a",
-                label="positive",
-            )
-        ],
-        needs_review=False,
+    monkeypatch.setattr(
+        pipeline,
+        "_single_vote",
+        single_voting,
     )
 
     decision = run_pipeline(
@@ -380,11 +395,13 @@ def test_single_voter_configuration(context):
     assert decision.status == "signal"
     assert decision.config["use_voting"] is False
 
-    assert (
-        context["voting"].call_args.kwargs["single"]
-        is True
+    single_voting.assert_called_once_with(
+        context["headline"],
+        context["settings"],
+        fake,
     )
 
+    context["voting"].assert_not_called()
 
 def test_exchange_mismatch_prevents_signal(context):
     install_successful_run(context)
@@ -547,3 +564,249 @@ def test_decision_metadata(context):
     assert len(decision.run_id) == 8
     assert decision.latency_ms >= 0
     assert decision.created_at.utcoffset() is not None
+
+def configure_verification_models(context):
+    context["settings"] = (
+        context["settings"].model_copy(
+            update={
+                "reviewer_model": "test/reviewer",
+                "voter_models": [
+                    "provider-a/model",
+                    "provider-b/model",
+                    "provider-c/model",
+                ],
+            }
+        )
+    )
+
+
+def reviewer_pass_response():
+    return LLMResponse(
+        content=json.dumps({
+            "verdict": "pass",
+            "issues": [],
+            "fix": "",
+        })
+    )
+
+
+def sentiment_response(label):
+    return LLMResponse(
+        content=json.dumps({
+            "label": label,
+        })
+    )
+
+def test_pipeline_uses_actual_reviewer(
+    context,
+    monkeypatch,
+):
+    configure_verification_models(context)
+
+    monkeypatch.setattr(
+        pipeline,
+        "_review_verdict",
+        context["real_reviewer"],
+    )
+
+    fake = context["install_llm"]([
+        context["extraction_response"](),
+        lookup_response(),
+        search_response(),
+        verdict_response(
+            evidence_urls=[
+                "https://example.com/news"
+            ],
+        ),
+        reviewer_pass_response(),
+    ])
+
+    decision = run_pipeline(context)
+
+    assert decision.status == "signal"
+    assert decision.reason_code == "SIGNAL_OK"
+
+    assert decision.review is not None
+    assert decision.review.verdict == "pass"
+    assert decision.review_rounds == 1
+
+    assert len(fake.calls) == 5
+
+    assert fake.calls[4]["model"] == (
+        "test/reviewer"
+    )
+
+    context["reviewer"].assert_not_called()
+
+def test_pipeline_uses_actual_voting(
+    context,
+    monkeypatch,
+):
+    configure_verification_models(context)
+
+    monkeypatch.setattr(
+        pipeline,
+        "vote_sentiment",
+        context["real_voting"],
+    )
+
+    fake = context["install_llm"]([
+        context["extraction_response"](),
+        lookup_response(),
+        verdict_response(),
+        sentiment_response("positive"),
+        sentiment_response("positive"),
+        sentiment_response("negative"),
+    ])
+
+    decision = run_pipeline(context)
+
+    assert decision.status == "signal"
+    assert decision.reason_code == "SIGNAL_OK"
+
+    assert decision.vote is not None
+    assert decision.vote.label == "positive"
+    assert decision.vote.agree == 2
+    assert decision.vote.total == 3
+    assert decision.vote.needs_review is False
+
+    assert [
+        call["model"]
+        for call in fake.calls[3:]
+    ] == context["settings"].voter_models
+
+    context["voting"].assert_not_called()
+
+def test_pipeline_uses_actual_single_voter(context):
+    configure_verification_models(context)
+
+    fake = context["install_llm"]([
+        context["extraction_response"](),
+        lookup_response(),
+        verdict_response(),
+        sentiment_response("positive"),
+    ])
+
+    decision = run_pipeline(
+        context,
+        use_voting=False,
+    )
+
+    assert decision.status == "signal"
+    assert decision.reason_code == "SIGNAL_OK"
+
+    assert decision.vote is not None
+    assert decision.vote.total == 1
+    assert decision.vote.agree == 1
+    assert decision.vote.label == "positive"
+
+    assert len(decision.vote.votes) == 1
+
+    assert len(fake.calls) == 4
+
+    assert fake.calls[3]["model"] == (
+        context["settings"].voter_models[0]
+    )
+
+    context["voting"].assert_not_called()
+
+def test_pipeline_integrates_actual_verification(
+    context,
+    monkeypatch,
+):
+    configure_verification_models(context)
+
+    monkeypatch.setattr(
+        pipeline,
+        "_review_verdict",
+        context["real_reviewer"],
+    )
+
+    monkeypatch.setattr(
+        pipeline,
+        "vote_sentiment",
+        context["real_voting"],
+    )
+
+    fake = context["install_llm"]([
+        context["extraction_response"](),
+        lookup_response(),
+        search_response(),
+        verdict_response(
+            evidence_urls=[
+                "https://example.com/news"
+            ],
+        ),
+        reviewer_pass_response(),
+        sentiment_response("positive"),
+        sentiment_response("positive"),
+        sentiment_response("negative"),
+    ])
+
+    decision = run_pipeline(context)
+
+    assert decision.status == "signal"
+    assert decision.reason_code == "SIGNAL_OK"
+
+    assert decision.review.verdict == "pass"
+    assert decision.vote.agree == 2
+    assert decision.vote.total == 3
+
+    assert decision.review_rounds == 1
+    assert decision.llm_turns == 3
+
+    assert len(decision.tool_calls) == 2
+    assert len(fake.calls) == 8
+
+    context["reviewer"].assert_not_called()
+    context["voting"].assert_not_called()
+
+    context["memory"].remember.assert_called_once()
+
+def test_actual_reviewer_triggers_evidence_revision(
+    context,
+    monkeypatch,
+):
+    configure_verification_models(context)
+
+    monkeypatch.setattr(
+        pipeline,
+        "_review_verdict",
+        context["real_reviewer"],
+    )
+
+    fake = context["install_llm"]([
+        context["extraction_response"](),
+        lookup_response(),
+        verdict_response(),
+        search_response(),
+        verdict_response(
+            call_id="revised-verdict",
+            evidence_urls=[
+                "https://example.com/news"
+            ],
+        ),
+        reviewer_pass_response(),
+    ])
+
+    decision = run_pipeline(context)
+
+    assert decision.status == "signal"
+
+    assert decision.review_rounds == 2
+    assert decision.review.verdict == "pass"
+
+    assert decision.verdict.evidence_urls == [
+        "https://example.com/news"
+    ]
+
+    assert decision.llm_turns == 4
+    assert len(decision.tool_calls) == 2
+
+    assert len(fake.calls) == 6
+
+    assert "reviewer rejected" in (
+        fake.calls[3]["messages"][-1]["content"]
+    )
+
+    context["reviewer"].assert_not_called()
