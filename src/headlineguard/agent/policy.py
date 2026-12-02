@@ -8,6 +8,7 @@ from headlineguard.models import (
     Review,
     VoteResult,
     Status,
+    ListingMatch,
 )
 
 
@@ -17,6 +18,9 @@ class ListingLookup(Protocol):
     def exists(self, ticker: str) -> bool:
         ...
 
+    def get(self, ticker: str) -> ListingMatch | None:
+        ...
+
     def name_matches(
         self,
         ticker: str,
@@ -24,6 +28,53 @@ class ListingLookup(Protocol):
     ) -> bool:
         ...
 
+def _has_valid_majority(
+    vote: VoteResult | None,
+) -> bool:
+    """Validate aggregate sentiment against individual votes."""
+
+    if (
+        vote is None
+        or vote.needs_review
+        or vote.label is None
+    ):
+        return False
+
+    # Supported configurations:
+    # one voter for evaluation or three for full voting.
+    if vote.total not in (1, 3):
+        return False
+
+    # Every attempted voter must have a record.
+    if len(vote.votes) != vote.total:
+        return False
+
+    # Reject missing or repeated model identities.
+    model_names = [
+        item.model.strip().casefold()
+        for item in vote.votes
+    ]
+
+    if (
+        not all(model_names)
+        or len(set(model_names)) != vote.total
+    ):
+        return False
+
+    # Count actual successful votes for the claimed label.
+    actual_agreement = sum(
+        1
+        for item in vote.votes
+        if item.error is None
+        and item.label == vote.label
+    )
+
+    # The reported agreement must match the actual votes.
+    if vote.agree != actual_agreement:
+        return False
+
+    # A strict majority must support the claimed label.
+    return actual_agreement > vote.total // 2
 
 def decide(
     extraction: Extraction,
@@ -121,6 +172,21 @@ def decide(
             "company name.",
         )
 
+    listing = listings.get(verdict.ticker)
+
+    if (
+        listing is None
+        or not verdict.exchange
+        or listing.exchange != verdict.exchange
+        or listing.symbol.strip().upper()
+        != verdict.ticker.strip().upper()
+    ):
+        return hold(
+            "TICKER_MISMATCH",
+            "The ticker or exchange does not match "
+            "the listing record.",
+        )
+
     # 4. Confidence threshold
 
     if verdict.confidence < settings.min_confidence:
@@ -149,11 +215,7 @@ def decide(
 
     # 6. Sentiment voting
 
-    if (
-        vote is None
-        or vote.needs_review
-        or vote.label is None
-    ):
+    if not _has_valid_majority(vote):
         return hold(
             "NO_VOTE_MAJORITY",
             "No valid sentiment majority was established.",
