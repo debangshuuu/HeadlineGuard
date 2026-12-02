@@ -1,0 +1,183 @@
+
+from typing import Protocol
+
+from headlineguard.config import Settings
+from headlineguard.models import (
+    Extraction,
+    Verdict,
+    Review,
+    VoteResult,
+    Status,
+)
+
+
+class ListingLookup(Protocol):
+    """Listing operations required by the decision policy."""
+
+    def exists(self, ticker: str) -> bool:
+        ...
+
+    def name_matches(
+        self,
+        ticker: str,
+        company_name: str,
+    ) -> bool:
+        ...
+
+
+def decide(
+    extraction: Extraction,
+    verdict: Verdict,
+    review: Review | None,
+    vote: VoteResult | None,
+    listings: ListingLookup,
+    settings: Settings,
+    budget_exhausted: bool,
+    use_reviewer: bool,
+) -> tuple[Status, str, str, str | None]:
+    """Apply ordered decision rules to a resolved headline."""
+
+    entity = (
+        verdict.company_name
+        or extraction.primary_company_mention
+        or "Unknown entity"
+    )
+
+    def hold(
+        code: str,
+        reason: str,
+    ) -> tuple[Status, str, str, None]:
+        return (
+            "held",
+            code,
+            f"{entity}: {reason}",
+            None,
+        )
+
+    # 1. Entity resolution checks
+
+    if verdict.outcome == "not_a_company":
+        return hold(
+            "NOT_A_COMPANY",
+            "No relevant listed business was identified.",
+        )
+
+    if verdict.outcome == "unlisted":
+        return hold(
+            "UNLISTED_COMPANY",
+            "The identified company is not listed.",
+        )
+
+    if verdict.outcome == "ambiguous":
+        return hold(
+            "AMBIGUOUS_ENTITY",
+            "Available evidence cannot distinguish "
+            "between possible entities.",
+        )
+
+    if verdict.outcome == "unresolved":
+        if budget_exhausted:
+            return hold(
+                "TOOL_BUDGET_EXHAUSTED",
+                "The execution budget expired before "
+                "the entity could be resolved.",
+            )
+
+        return hold(
+            "UNRESOLVED",
+            "The entity could not be resolved.",
+        )
+
+    # 2. Business relationship verification
+
+    if not verdict.link_verified:
+        return hold(
+            "NOT_VERIFIED",
+            "The relationship between the headline "
+            "and the company was not verified.",
+        )
+
+    # 3. Listing verification
+
+    if (
+        not verdict.ticker
+        or not listings.exists(verdict.ticker)
+    ):
+        return hold(
+            "TICKER_NOT_IN_LISTINGS",
+            "The ticker is missing from the listing snapshot.",
+        )
+
+    if (
+        not verdict.company_name
+        or not listings.name_matches(
+            verdict.ticker,
+            verdict.company_name,
+        )
+    ):
+        return hold(
+            "TICKER_MISMATCH",
+            "The ticker does not match the identified "
+            "company name.",
+        )
+
+    # 4. Confidence threshold
+
+    if verdict.confidence < settings.min_confidence:
+        return hold(
+            "LOW_CONFIDENCE",
+            f"Confidence {verdict.confidence:.2f} is below "
+            f"the required threshold "
+            f"{settings.min_confidence:.2f}.",
+        )
+
+    # 5. Independent reviewer
+
+    if use_reviewer:
+        if review is None:
+            return hold(
+                "REVIEWER_ERROR",
+                "The required reviewer result is unavailable.",
+            )
+
+        if review.verdict == "fail":
+            return hold(
+                "REVIEW_FAILED",
+                "The independent reviewer rejected "
+                "the agent verdict.",
+            )
+
+    # 6. Sentiment voting
+
+    if (
+        vote is None
+        or vote.needs_review
+        or vote.label is None
+    ):
+        return hold(
+            "NO_VOTE_MAJORITY",
+            "No valid sentiment majority was established.",
+        )
+
+    if vote.label not in ("positive", "negative"):
+        return hold(
+            "NON_DIRECTIONAL",
+            f"The sentiment classification is "
+            f"{vote.label}.",
+        )
+
+    # 7. All checks passed
+    # These are simulated academic output labels only.
+
+    paper_action = (
+        "BUY"
+        if vote.label == "positive"
+        else "SELL"
+    )
+
+    return (
+        "signal",
+        "SIGNAL_OK",
+        f"{entity}: all required decision checks passed.",
+        paper_action,
+    )
