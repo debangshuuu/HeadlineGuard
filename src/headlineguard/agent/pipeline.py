@@ -433,7 +433,7 @@ def process_headline(
         stage = "resolver"
 
         toolbox.begin_run(headline)
-
+        state = ResolverState()
         result = resolve(
             headline=headline,
             extraction=extraction,
@@ -442,6 +442,7 @@ def process_headline(
             settings=settings,
             llm=llm,
             on_event=emit,
+            state=state,
         )
 
         state = result.state

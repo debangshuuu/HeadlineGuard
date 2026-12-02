@@ -153,6 +153,9 @@ def decide(
         vote is None
         or vote.needs_review
         or vote.label is None
+        or vote.total <= 0
+        or vote.agree <= vote.total // 2
+        or vote.agree > vote.total
     ):
         return hold(
             "NO_VOTE_MAJORITY",

@@ -318,13 +318,14 @@ def resolve(
     """Investigate a headline using dynamic LLM tool calls."""
 
     if state is None:
-        state = ResolverState(
-            messages=_initial_messages(
-                headline,
-                extraction,
-                memory_note,
-                settings,
-            )
+        state = ResolverState()
+
+    if not state.messages:
+        state.messages = _initial_messages(
+            headline,
+            extraction,
+            memory_note,
+            settings,
         )
     if state.tool_limit is None:
         state.tool_limit = settings.max_tool_calls
