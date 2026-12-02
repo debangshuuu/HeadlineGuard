@@ -354,8 +354,13 @@ With the default settings:
 These limits do not include extraction, independent review,
 sentiment classification or underlying request retries.
 
-The maximum number of independent review calls is three
-when both permitted revisions remain eligible for review.
+The maximum number of independent review invocations is
+three when both permitted revisions remain eligible for
+review.
+
+An invocation does not necessarily produce a model
+request because preliminary evidence validation can
+reject a verdict before contacting the model.
 
 When the investigation tool allowance is exhausted, the
 resolver removes investigation tools from the offered
@@ -366,6 +371,33 @@ resolver returns an unresolved fallback.
 
 The Python-side execution checks remain authoritative even
 when a model does not honour the requested tool selection.
+
+### Exhaustion Classification
+
+ResolverResult records whether execution limits have
+been reached and identifies the corresponding
+exhaustion reason.
+
+| exhaustion_reason | Meaning |
+|---|---|
+| tool_budget | Investigation tool allowance reached |
+| turn_limit | Resolver turn allowance reached |
+| both | Both execution limits reached |
+| None | Neither execution limit reached |
+
+The pipeline forwards exhaustion_reason to the
+deterministic decision policy.
+
+Unresolved verdicts are mapped to reason codes based
+on the limit reached. When both limits are exhausted,
+TOOL_BUDGET_EXHAUSTED takes precedence and the
+explanation identifies both limits.
+
+Reaching an execution limit does not invalidate an
+otherwise acceptable final verdict.
+
+Revision rounds extend the applicable limits and
+recompute exhaustion status using the updated state.
 
 ## 9. Structured Model Outputs
 
@@ -406,7 +438,36 @@ statements are factually correct.
 Resolved verdicts require company identity, ticker,
 exchange and a verified relationship.
 
-Ticker and evidence references must originate from eligible
+The company name, ticker and exchange must correspond
+to the same observed listing record. Finding an
+unrelated record containing the proposed ticker is
+insufficient.
+
+Direct company references are checked against the
+headline and extracted entity mention.
+
+Indirect references, including brands and products,
+require cited external evidence supporting their
+relationship with the proposed company.
+
+Unlisted verdicts require affirmative evidence of
+unlisted status. Absence from the listing index alone
+is insufficient because the listing snapshot may be
+incomplete.
+
+Evidence URLs must originate from observed investigation
+results.
+
+Previously verified memory can provide useful context
+but does not replace the current listing identity and
+relationship checks.
+
+These deterministic checks strengthen evidence
+validation but rely partly on normalized text matching
+and phrase-based heuristics. Independent review remains
+necessary for assessing semantic relationships and
+potentially contradictory evidence.
+ must originate from eligible
 observed tool results.
 
 ## 11. Independent Review and Revision
@@ -443,13 +504,29 @@ additional check, not a guarantee of factual correctness.
 ## 12. Sentiment Classification
 
 Sentiment classification is performed only when the
-pipeline's applicable identity and review checks pass.
+pipeline's applicable identity, confidence and review
+checks pass.
 
-The intended full configuration uses three sentiment
-models.
+The classification target is headline tone rather than
+predicted business performance or future price movement.
 
-The evaluation configuration can also request a single
-voter to study the effect of voting.
+### Three-Model Configuration
+
+The normal execution configuration uses three distinct
+sentiment models.
+
+The verification interface is:
+
+```python
+vote_sentiment(
+    headline,
+    settings=None,
+    llm=None,
+)
+```
+
+Each configured model independently classifies the
+headline and optional summary.
 
 Supported labels are:
 
@@ -459,14 +536,50 @@ Supported labels are:
 - mixed
 - unclear
 
-The deterministic policy rejects missing majorities,
-invalid aggregate vote counts and non-directional labels.
+A majority requires at least two models to agree.
 
-This validation does not independently recompute every
-individual vote.
+The voting implementation sets needs_review when no
+majority exists, the winning label is unclear, or any
+individual voter fails or returns unclear.
 
-Model diversity is intended to reduce some independent
-classification errors, but correlated errors remain
+### Single-Model Evaluation
+
+For controlled evaluation, the pipeline provides a
+single-model adapter selected through use_voting=False
+or the CLI's --single-voter argument.
+
+The adapter uses the first configured sentiment model
+and returns the same VoteResult structure as the normal
+three-model implementation.
+
+The adapter maintains a separate classification prompt.
+A shared classification function would improve
+experimental consistency in future implementations.
+
+### Deterministic Vote Validation
+
+The decision policy does not blindly trust the
+aggregated VoteResult.
+
+It independently validates:
+
+- Supported voter totals of one or three.
+- Consistency between the total and individual records.
+- Unique, nonblank voter identities.
+- Consistency between the reported agreement count and
+  individual labels.
+- Exclusion of failed voters from agreement counts.
+- Existence of a strict majority.
+- The needs_review flag.
+
+Inconsistent or uncertain voting results produce
+NO_VOTE_MAJORITY.
+
+A valid majority with a non-directional label is held
+under NON_DIRECTIONAL.
+
+Model diversity may reduce independent classification
+errors, but correlated errors and shared biases remain
 possible.
 
 ## 13. Deterministic Decision Policy
@@ -476,14 +589,25 @@ rather than being left entirely to the language model.
 
 The policy applies ordered checks covering:
 
-1. Verdict outcome.
+
+The policy applies ordered checks covering:
+
+1. Verdict outcome and applicable execution exhaustion.
 2. Verified company relationship.
 3. Ticker existence.
 4. Company-name consistency.
-5. Minimum confidence.
-6. Required reviewer approval.
-7. Sentiment majority.
-8. Directional sentiment.
+5. Ticker and exchange consistency with the listing record.
+6. Minimum confidence.
+7. Required reviewer approval.
+8. Individual vote and majority consistency.
+9. Directional sentiment.
+
+The pipeline additionally checks listing identity
+before requesting sentiment classification.
+
+Any applicable failed verification check produces a
+held decision.
+
 
 The pipeline additionally checks exchange identity before
 allowing a simulated signal.
@@ -501,15 +625,16 @@ decision.
 | UNLISTED_COMPANY | Identified company is unlisted |
 | AMBIGUOUS_ENTITY | Multiple plausible entities |
 | UNRESOLVED | Insufficient evidence |
-| TOOL_BUDGET_EXHAUSTED | Execution ended without sufficient resolution |
+| TOOL_BUDGET_EXHAUSTED | Investigation tool allowance exhausted; may also indicate both limits were reached |
+| TURN_LIMIT_EXHAUSTED | Resolver turn allowance exhausted while tool allowance remained |
 | NOT_VERIFIED | Company relationship not verified |
 | TICKER_NOT_IN_LISTINGS | Ticker absent from listing index |
 | TICKER_MISMATCH | Company or exchange identity inconsistent |
 | LOW_CONFIDENCE | Confidence below threshold |
-| REVIEW_FAILED | Required reviewer rejected verdict |
-| REVIEWER_ERROR | Reviewer unavailable or failed |
+| REVIEW_FAILED | Required reviewer returned a failed review |
+| REVIEWER_ERROR | Required review result unavailable or unexpected reviewer-stage exception |
 | NO_VOTE_MAJORITY | No valid sentiment majority |
-| NON_DIRECTIONAL | Neutral, mixed or unclear sentiment |
+| NON_DIRECTIONAL | Valid sentiment majority with a non-directional label |
 | EXTRACTION_ERROR | Extraction failed |
 | AGENT_ERROR | Unexpected operational failure |
 
@@ -587,6 +712,21 @@ tools and memory implementations.
 Lazy imports permit agent-core testing before external
 production modules are available.
 
+The use_reviewer parameter controls independent
+verification for experimental comparisons.
+
+The use_voting parameter selects between normal
+three-model sentiment voting and the pipeline's
+single-model evaluation adapter.
+
+The resolver's execution-exhaustion reason is
+forwarded through the pipeline to the policy so
+that held decisions accurately identify the limit
+that prevented resolution.
+
+Neither evaluation option removes the deterministic
+listing, confidence or vote-consistency checks.
+
 ## 16. Events and Observability
 
 The pipeline and resolver emit structured events.
@@ -613,8 +753,16 @@ The final Decision also records:
 - Non-secret configuration snapshot.
 - UTC creation timestamp.
 
-The number of reviewer calls is recorded separately from
-the number of resolver revisions.
+The review_rounds field counts reviewer invocations
+rather than resolver revisions or actual reviewer
+model requests.
+
+The llm_turns field counts completed resolver turns.
+It does not include extraction, reviewer requests,
+sentiment classification or underlying provider retries.
+
+These metrics therefore describe investigation activity
+rather than total model requests or complete API cost.
 
 UI callback failures are isolated from the investigation.
 
@@ -670,8 +818,32 @@ Individual components are tested independently:
 
 ### Integration Tests
 
-The pipeline is exercised with controlled dependencies to
-verify interactions between the agent-core components.
+The pipeline is exercised with controlled dependencies
+to verify interactions between the agent-core
+components.
+
+Additional integration tests execute the actual
+independent reviewer and sentiment voting
+implementations.
+
+FakeLLMClient supplies scripted model responses while
+the real verification functions execute their
+validation and aggregation logic.
+
+Coverage includes:
+
+- Actual reviewer interface compatibility.
+- Actual three-model voting interface compatibility.
+- Single-model sentiment evaluation.
+- Combined reviewer and voting execution.
+- Reviewer-triggered evidence collection.
+- Tool-budget exhaustion reporting.
+- Turn-limit exhaustion reporting.
+- Preservation of valid final-turn verdicts.
+
+These tests address interface mismatches that could
+remain undetected when entire verification functions
+are replaced with permissive mocks.
 
 ### Scenario Tests
 
@@ -687,7 +859,8 @@ The scenario suite includes:
 - Persistent reviewer failure.
 - Incorrect listing identity.
 - Sentiment disagreement.
-- Invalid voting counts.
+- Invalid aggregate voting counts.
+- Inconsistent individual sentiment votes.
 - Persistent memory safeguards.
 - Partial investigation traces after failures.
 - Decision serialization.
@@ -728,6 +901,13 @@ remain separate validation requirements.
 | Separate decision persistence | Keep investigation independent of storage | Caller must handle persistence |
 | Offline fake clients | Reproducible tests without API access | Cannot measure real model performance |
 | OpenRouter-compatible client | Centralized configurable model access | Gateway availability is an external dependency |
+| Evidence-backed identity validation | Require matching company, ticker and exchange observations | Text matching cannot guarantee semantic
+correctness |
+| Affirmative unlisted evidence | Avoid treating missing listings as proof of unlisted status | Additional investigation may be required |
+| Separate exhaustion reasons | Improve transparency of unresolved investigations | Additional policy and integration handling |
+| Individual vote validation | Prevent contradictory aggregates from passing policy checks | Additional validation logic |
+| Single-model evaluation adapter | Enable controlled voting comparisons | Separately maintained classification prompt |
+| Real-interface integration tests | Detect mismatches concealed by permissive mocks | Additional test setup and maintenance |
 
 ## 20. Limitations and Future Work
 
@@ -752,6 +932,17 @@ remain separate validation requirements.
 HeadlineGuard is an academic investigation and verification
 prototype, not a financial advisory or trading system.
 
+- Evidence relationship checks use text-based heuristics
+  and may misinterpret negation, ambiguity or context.
+- Independent review can reject otherwise plausible
+  verdicts when source URLs are unavailable.
+- Strict voting uncertainty handling may hold cases
+  despite agreement between two available models.
+- Single-model and three-model evaluation prompts
+  should eventually share a common classifier.
+- Resolver turn counts do not represent the complete
+  number of model requests or total investigation cost.
+
 ## 21. Agent-Core Implementation Status
 
 The agent-core work package includes:
@@ -769,9 +960,61 @@ The agent-core work package includes:
 11. Offline integration and scenario tests.
 12. Architecture and design documentation.
 
+### Peer Review and Corrective Integration
+
+Subsequent peer review identified opportunities to
+strengthen the implementation.
+
+The resulting corrections include:
+
+- Company, ticker and exchange consistency validation.
+- Individual sentiment vote validation.
+- Evidence-backed entity relationship checks.
+- Affirmative evidence requirements for unlisted
+  verdicts.
+- Separate tool-budget and turn-limit exhaustion
+  tracking.
+- Compatibility with the actual reviewer and voting
+  interfaces.
+- Single-model sentiment evaluation.
+- Integration tests for the actual verification
+  implementations.
+- Regression tests for contradictory sentiment votes.
+- End-to-end execution-exhaustion reporting.
+
+The corrected components are synchronized through
+development branches and remain subject to the
+repository's peer-review and merge workflow.
+
 The status of individual pull requests and production
 dependencies must be checked against the repository before
 claiming that the complete application is integrated.
 
 No real-world accuracy or evaluation result is claimed
 without an actual evaluation run.
+
+The actual reviewer interface is:
+
+```python
+review_verdict(
+    headline,
+    verdict,
+    tool_calls=None,
+    settings=None,
+    llm=None,
+)
+```
+
+The pipeline provides the reviewer with successful
+investigation observations rather than relying only
+on abbreviated tool-result summaries.
+
+Resolved and unlisted verdicts require successful tool
+evidence and at least one nonblank evidence URL before
+the reviewer can approve them.
+
+A verdict without sufficient evidence can be rejected
+before a reviewer model request is made.
+
+Provider and structured-output failures inside the
+reviewer are converted into failed Review objects.

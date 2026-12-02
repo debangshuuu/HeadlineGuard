@@ -36,21 +36,29 @@ hold uncertain conclusions for further consideration.
 
 ### Implemented Agent Core
 
+
 - Structured headline and entity extraction.
 - Dynamic LLM-driven tool selection.
 - Multi-step investigation.
 - Structured verdict submission.
-- Evidence provenance validation.
+- Evidence-backed company identity validation.
+- Verification of company name, ticker and exchange.
+- Affirmative evidence requirements for unlisted companies.
 - Reviewer-driven self-correction.
-- Configurable execution budgets.
+- Separate tool-budget and turn-limit tracking.
 - Deterministic decision policy.
-- Sentiment voting integration.
+- Three-model sentiment voting.
+- Individual vote and majority consistency validation.
+- Single-model sentiment evaluation.
 - Verified entity memory safeguards.
 - Structured investigation events.
+- Partial investigation trace preservation.
 - Command-line interface.
 - Offline unit, integration and scenario tests.
 
 ### Planned Production Integration
+
+### Additional System Components
 
 - NSE and BSE listing database.
 - Web search and article retrieval.
@@ -58,6 +66,17 @@ hold uncertain conclusions for further consideration.
 - Persistent SQLite storage and entity memory.
 - Streamlit dashboard.
 - Dataset-based evaluation and baseline comparisons.
+
+Independent review, sentiment voting, keyword baseline
+and evaluation metrics have been implemented in their
+respective development work packages.
+
+The agent pipeline has been tested against the actual
+reviewer and voting implementations using scripted model
+responses.
+
+Complete production integration remains subject to
+verification of the remaining team components.
 
 ## Architecture
 
@@ -222,7 +241,7 @@ and validated using Pydantic Settings.
 | OPENROUTER_API_KEY | Unset | Model gateway credential |
 | AGENT_MODEL | Unset | Extraction and resolver model |
 | REVIEWER_MODEL | Unset | Independent reviewer |
-| VOTER_MODELS | Unset | Sentiment classification models |
+| VOTER_MODELS | Unset | Three distinct comma-separated sentiment model identifiers |
 | TEMPERATURE | 0 | Sampling temperature |
 | MAX_TOOL_CALLS | 6 | Initial tool allowance |
 | MAX_AGENT_TURNS | 10 | Resolver turns per round |
@@ -252,6 +271,26 @@ With the default configuration:
 These limits exclude extraction, independent review,
 sentiment classification and underlying request retries.
 
+The resolver distinguishes between exhaustion of the
+investigation tool budget and exhaustion of the model
+turn limit.
+
+Unresolved investigations receive an explanatory reason:
+
+- TOOL_BUDGET_EXHAUSTED: Investigation tool allowance
+  exhausted.
+- TURN_LIMIT_EXHAUSTED: Resolver turn allowance exhausted
+  while investigation calls remain available.
+- UNRESOLVED: Investigation ended without resolution
+  before either limit was reached.
+
+When both limits are exhausted, TOOL_BUDGET_EXHAUSTED
+takes precedence, with both limits identified in the
+decision explanation.
+
+A valid verdict submitted on the final permitted turn
+remains eligible for subsequent verification.
+
 ## Command-Line Interface
 
 View the available arguments:
@@ -279,15 +318,34 @@ Optional arguments:
 The CLI displays structured investigation events followed
 by the final Decision object as JSON.
 
+Normal execution uses three configured sentiment models.
+
+The --single-voter option uses the first configured
+sentiment model for controlled evaluation. It preserves
+the same structured VoteResult interface used by
+three-model voting.
+
+The --no-reviewer and --single-voter options are intended
+for experimental comparisons, not as improvements to the
+normal verification configuration.
+
 ## Testing
 
-The agent-core tests use scripted model responses and
-mocked external dependencies.
+
+The agent-core tests use scripted language-model
+responses and controlled external dependencies.
+
+Integration tests also execute the actual independent
+reviewer and sentiment voting functions while replacing
+external model requests with FakeLLMClient.
+
+These tests verify interface compatibility, evidence
+validation, reviewer-triggered revisions, sentiment
+aggregation, single-model evaluation and deterministic
+failure handling.
 
 No API key or network connection is required for these
-offline tests.
-
-Run the complete available test suite:
+agent-core offline tests.
 
 ```bash
 python -m pytest -q
@@ -313,37 +371,44 @@ python -m pytest tests/test_agent_scenarios.py -v
 
 ### Offline Demonstration
 
-The following tests demonstrate individual investigation
-capabilities using fictional data.
+The following tests demonstrate investigation
+capabilities using fictional data and scripted model
+responses.
 
-**Complete pipeline:**
+**Complete verification pipeline:**
 
 ```bash
-python -m pytest tests/test_agent_pipeline.py::test_complete_successful_pipeline -v
+python -m pytest tests/test_agent_pipeline.py::test_pipeline_integrates_actual_verification -v
 ```
 
-**Entity name collision:**
+**Reviewer-triggered evidence collection:**
 
 ```bash
-python -m pytest tests/test_agent_scenarios.py::test_name_collision_requires_investigation -v
+python -m pytest tests/test_agent_pipeline.py::test_actual_reviewer_triggers_evidence_revision -v
 ```
 
-**Reviewer-driven self-correction:**
+**Single-model sentiment evaluation:**
 
 ```bash
-python -m pytest tests/test_agent_pipeline.py::test_failed_review_then_successful_revision -v
+python -m pytest tests/test_agent_pipeline.py::test_pipeline_uses_actual_single_voter -v
 ```
 
-**Budget exhaustion:**
+**Tool-budget exhaustion:**
 
 ```bash
-python -m pytest tests/test_agent_scenarios.py::test_pipeline_budget_exhaustion_is_held -v
+python -m pytest tests/test_agent_pipeline.py::test_pipeline_reports_tool_budget_exhaustion -v
 ```
 
-**Unexpected model failure:**
+**Turn-limit exhaustion:**
 
 ```bash
-python -m pytest tests/test_agent_scenarios.py::test_partial_trace_survives_agent_failure -v
+python -m pytest tests/test_agent_pipeline.py::test_pipeline_reports_turn_limit_exhaustion -v
+```
+
+**Inconsistent individual sentiment votes:**
+
+```bash
+python -m pytest tests/test_agent_scenarios.py::test_inconsistent_individual_votes_prevent_signal -v
 ```
 
 These tests demonstrate controlled software behaviour,
@@ -404,21 +469,38 @@ than confirmed completion of every component.
 - Confidence values are not calibrated probabilities.
 - Offline tests do not measure real-world accuracy.
 - Complete production integration requires verification.
+- Evidence matching uses deterministic text-based heuristics that cannot establish every semantic relationship.
+- Independent review requires supporting source URLs, which may increase investigation cost.
+- Failed or unclear sentiment votes require further review even when the remaining models agree.
+- The single-model evaluation adapter maintains a separate classification prompt.
+
 
 ## Current Integration Status
 
-The agent-core implementation is available through its
-development branches and pull requests.
 
-Offline integration and scenario testing have been
-performed using controlled dependencies.
+## Current Integration Status
+
+The agent-core implementation includes structured
+extraction, evidence-backed resolution, bounded
+investigation, reviewer-driven revisions, sentiment
+classification and deterministic decision rules.
+
+Review-driven corrections strengthen listing identity
+validation, evidence provenance, individual sentiment
+vote consistency and execution-exhaustion reporting.
+
+The actual independent reviewer and voting functions
+have been exercised together in offline integration tests.
+
+Development branches and pull requests are used to
+integrate the completed work packages through peer review.
 
 Production tools, persistent storage, live model
 compatibility, application integration and empirical
-evaluation require separate verification.
+evaluation require separate end-to-end verification.
 
 Refer to the repository's pull requests for the latest
-integration status.
+merge and integration status.
 
 ## Ethics and Disclaimer
 
