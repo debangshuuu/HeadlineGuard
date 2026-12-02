@@ -1,7 +1,7 @@
 import json
 
 from headlineguard.config import Settings
-from headlineguard.llm import LLMResponse
+from headlineguard.llm import LLMError, LLMResponse
 from headlineguard.models import (
     Headline,
     Review,
@@ -142,3 +142,65 @@ def test_reviewer_can_flag_unsupported_proposal():
     assert result.verdict == "fail"
     assert "ticker" in result.issues[0]
     assert "exchange source" in result.fix
+
+
+def test_llm_failure_returns_safe_failed_review():
+    fake = FakeLLMClient([
+        LLMError("provider failed; secret-token-must-not-leak")
+    ])
+
+    result = review_verdict(
+        Headline(id="headline-1", title="Infosys wins a contract"),
+        make_verdict(),
+        make_evidence(),
+        make_settings(),
+        fake,
+    )
+
+    assert result.verdict == "fail"
+    assert result.issues == [
+        "The independent review could not be completed."
+    ]
+    assert "secret-token-must-not-leak" not in str(result)
+
+
+def test_invalid_json_returns_safe_failed_review():
+    fake = FakeLLMClient([
+        LLMResponse(content="not valid JSON"),
+        LLMResponse(content="still not valid JSON"),
+    ])
+
+    result = review_verdict(
+        Headline(id="headline-1", title="Infosys wins a contract"),
+        make_verdict(),
+        make_evidence(),
+        make_settings(),
+        fake,
+    )
+
+    assert result.verdict == "fail"
+    assert result.issues == [
+        "The independent review could not be completed."
+    ]
+    assert len(fake.calls) == 2
+
+
+def test_invalid_review_schema_returns_safe_failed_review():
+    fake = FakeLLMClient([
+        make_review_response("maybe"),
+        make_review_response("maybe"),
+    ])
+
+    result = review_verdict(
+        Headline(id="headline-1", title="Infosys wins a contract"),
+        make_verdict(),
+        make_evidence(),
+        make_settings(),
+        fake,
+    )
+
+    assert result.verdict == "fail"
+    assert result.issues == [
+        "The independent review could not be completed."
+    ]
+    assert len(fake.calls) == 2
