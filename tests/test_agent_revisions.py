@@ -499,3 +499,174 @@ def test_revision_can_use_extended_tool_budget(context):
 
     assert fake.calls[0]["tool_choice"] == "auto"
     assert second.budget_exhausted is False
+
+def test_turn_limit_exhausted_with_tools_remaining(
+    context,
+):
+    context["settings"] = Settings(
+        _env_file=None,
+        agent_model="test/agent",
+        max_tool_calls=4,
+        max_agent_turns=2,
+    )
+
+    fake = FakeLLMClient([
+        lookup_response(),
+        LLMResponse(
+            content="I need further investigation."
+        ),
+    ])
+
+    result = resolve(**context, llm=fake)
+
+    assert result.verdict.outcome == "unresolved"
+    assert result.budget_exhausted is True
+    assert result.exhaustion_reason == "turn_limit"
+
+    assert result.llm_turns == 2
+    assert result.state.tools_used == 1
+
+    assert (
+        result.state.tools_used
+        < result.state.tool_limit
+    )
+
+    assert "turn limit exhausted" in (
+        result.verdict.rationale.lower()
+    )
+
+def test_tool_budget_exhausted_with_turns_remaining(
+    context,
+):
+    context["settings"] = Settings(
+        _env_file=None,
+        agent_model="test/agent",
+        max_tool_calls=1,
+        max_agent_turns=5,
+    )
+
+    fake = FakeLLMClient([
+        lookup_response(),
+        LLMResponse(
+            content="I need further evidence."
+        ),
+    ])
+
+    result = resolve(**context, llm=fake)
+
+    assert result.verdict.outcome == "unresolved"
+    assert result.budget_exhausted is True
+    assert result.exhaustion_reason == "tool_budget"
+
+    assert result.state.tools_used == 1
+    assert result.llm_turns == 2
+
+    assert (
+        result.state.turns
+        < result.state.turn_limit
+    )
+
+    assert "tool budget exhausted" in (
+        result.verdict.rationale.lower()
+    )
+
+def test_both_execution_limits_exhausted(context):
+    context["settings"] = Settings(
+        _env_file=None,
+        agent_model="test/agent",
+        max_tool_calls=1,
+        max_agent_turns=2,
+    )
+
+    fake = FakeLLMClient([
+        lookup_response(),
+        LLMResponse(
+            content="More evidence is required."
+        ),
+    ])
+
+    result = resolve(**context, llm=fake)
+
+    assert result.verdict.outcome == "unresolved"
+    assert result.budget_exhausted is True
+    assert result.exhaustion_reason == "both"
+
+    assert result.state.tools_used == 1
+    assert result.llm_turns == 2
+
+    assert "tool budget and resolver turn limit" in (
+        result.verdict.rationale.lower()
+    )
+
+def test_successful_resolution_without_exhaustion(
+    context,
+):
+    result = initial_result(context)
+
+    assert result.verdict.outcome == "resolved"
+    assert result.budget_exhausted is False
+    assert result.exhaustion_reason is None
+
+def test_valid_verdict_on_final_turn_is_preserved(
+    context,
+):
+    context["settings"] = Settings(
+        _env_file=None,
+        agent_model="test/agent",
+        max_tool_calls=4,
+        max_agent_turns=2,
+    )
+
+    result = initial_result(context)
+
+    assert result.verdict.outcome == "resolved"
+    assert result.budget_exhausted is True
+    assert result.exhaustion_reason == "turn_limit"
+
+    assert result.llm_turns == 2
+    assert result.state.tools_used == 1
+
+def test_revision_recalculates_exhaustion_reason(
+    context,
+):
+    context["settings"] = Settings(
+        _env_file=None,
+        agent_model="test/agent",
+        max_tool_calls=1,
+        max_agent_turns=4,
+        max_revisions=2,
+    )
+
+    first = initial_result(context)
+
+    assert first.budget_exhausted is True
+    assert first.exhaustion_reason == "tool_budget"
+
+    fake = FakeLLMClient([
+        search_response(),
+        verdict_response(
+            call_id="revised-verdict",
+            evidence_urls=[
+                "https://example.com/news"
+            ],
+        ),
+    ])
+
+    second = revise(
+        first.state,
+        failed_review(),
+        remaining=2,
+        **context,
+        llm=fake,
+    )
+
+    assert second.verdict.outcome == "resolved"
+
+    assert second.state.tool_limit == 3
+    assert second.state.tools_used == 2
+
+    assert second.budget_exhausted is False
+    assert second.exhaustion_reason is None
+
+    # The earlier result retains its recorded status.
+    assert first.exhaustion_reason == "tool_budget"
