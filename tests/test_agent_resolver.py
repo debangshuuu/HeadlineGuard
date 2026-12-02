@@ -610,3 +610,426 @@ def test_unverified_resolved_verdict_is_rejected(context):
     assert "verified business relationship" in (
         fake.calls[2]["messages"][-1]["content"]
     )
+
+@pytest.mark.parametrize(
+    "overrides",
+    [
+        {"company_name": "Example Industries"},
+        {"exchange": "BSE"},
+        {"exchange": None},
+    ],
+)
+def test_listing_identity_mismatch_is_rejected(
+    context,
+    overrides,
+):
+    fake = FakeLLMClient([
+        lookup_response(),
+        verdict_response(
+            "invalid-verdict",
+            **overrides,
+        ),
+        verdict_response("correct-verdict"),
+    ])
+
+    result = resolve(**context, llm=fake)
+
+    assert result.verdict.outcome == "resolved"
+    assert result.verdict.company_name == "Example Technologies"
+    assert result.verdict.exchange == "NSE"
+    assert result.llm_turns == 3
+
+    assert "No observed listing matches" in (
+        fake.calls[2]["messages"][-1]["content"]
+    )
+
+
+def test_company_legal_suffix_is_normalized(context):
+    fake = FakeLLMClient([
+        lookup_response(),
+        verdict_response(
+            company_name="Example Technologies Ltd."
+        ),
+    ])
+
+    result = resolve(**context, llm=fake)
+
+    assert result.verdict.outcome == "resolved"
+    assert result.llm_turns == 2
+
+def test_memory_only_verdict_is_rejected(context):
+    original_execute = context["toolbox"].call.side_effect
+
+    def execute(name, args, step):
+        if name == "memory_lookup":
+            return make_tool_result(
+                name,
+                args,
+                step,
+                {
+                    "facts": [
+                        {
+                            "company_name": "Example Technologies",
+                            "ticker": "EXAMPLE",
+                            "exchange": "NSE",
+                            "listed": True,
+                        }
+                    ]
+                },
+            )
+
+        return original_execute(name, args, step)
+
+    context["toolbox"].call.side_effect = execute
+
+    fake = FakeLLMClient([
+        make_response(
+            make_tool_call(
+                "memory_lookup",
+                {"name": "Example Technologies"},
+                "memory-1",
+            )
+        ),
+        verdict_response("premature-verdict"),
+        lookup_response(),
+        verdict_response("correct-verdict"),
+    ])
+
+    result = resolve(**context, llm=fake)
+
+    assert result.verdict.outcome == "resolved"
+    assert result.llm_turns == 4
+
+    assert [
+        record.tool
+        for record in result.tool_calls
+    ] == [
+        "memory_lookup",
+        "lookup_listing",
+    ]
+
+    assert "No observed listing matches" in (
+        fake.calls[2]["messages"][-1]["content"]
+    )
+
+def use_brand_headline(context):
+    context["headline"] = make_headline(
+        "ExamplePhone receives excellent reviews"
+    )
+
+    context["extraction"] = (
+        context["extraction"].model_copy(
+            update={
+                "primary_company_mention": "ExamplePhone",
+                "mention_kind": "product",
+            }
+        )
+    )
+
+
+def search_brand_response():
+    return make_response(
+        make_tool_call(
+            "search_web",
+            {"query": "ExamplePhone manufacturer"},
+            "search-brand",
+        )
+    )
+
+
+def test_brand_requires_relationship_evidence(context):
+    use_brand_headline(context)
+
+    fake = FakeLLMClient([
+        lookup_response(),
+        verdict_response("unsupported-verdict"),
+        make_response(
+            make_tool_call(
+                "submit_verdict",
+                make_unresolved_verdict(),
+                "fallback-verdict",
+            )
+        ),
+    ])
+
+    result = resolve(**context, llm=fake)
+
+    assert result.verdict.outcome == "unresolved"
+
+    assert "company relationship requires" in (
+        fake.calls[2]["messages"][-1]["content"]
+    )
+
+
+def test_unrelated_external_evidence_is_rejected(context):
+    use_brand_headline(context)
+
+    fake = FakeLLMClient([
+        lookup_response(),
+        search_brand_response(),
+        verdict_response(
+            "unsupported-verdict",
+            evidence_urls=["https://example.com/news"],
+        ),
+        make_response(
+            make_tool_call(
+                "submit_verdict",
+                make_unresolved_verdict(),
+                "fallback-verdict",
+            )
+        ),
+    ])
+
+    result = resolve(**context, llm=fake)
+
+    assert result.verdict.outcome == "unresolved"
+
+    assert "company relationship requires" in (
+        fake.calls[3]["messages"][-1]["content"]
+    )
+
+
+def test_brand_with_relationship_evidence_is_resolved(
+    context,
+):
+    use_brand_headline(context)
+
+    original_execute = context["toolbox"].call.side_effect
+
+    def execute(name, args, step):
+        if name == "search_web":
+            return make_tool_result(
+                name,
+                args,
+                step,
+                {
+                    "results": [
+                        {
+                            "title": "ExamplePhone manufacturer",
+                            "url": "https://example.com/ownership",
+                            "snippet": (
+                                "ExamplePhone is manufactured "
+                                "by Example Technologies."
+                            ),
+                        }
+                    ]
+                },
+            )
+
+        return original_execute(name, args, step)
+
+    context["toolbox"].call.side_effect = execute
+
+    fake = FakeLLMClient([
+        lookup_response(),
+        search_brand_response(),
+        verdict_response(
+            evidence_urls=[
+                "https://example.com/ownership"
+            ],
+        ),
+    ])
+
+    result = resolve(**context, llm=fake)
+
+    assert result.verdict.outcome == "resolved"
+    assert result.verdict.ticker == "EXAMPLE"
+    assert result.llm_turns == 3
+
+def use_unlisted_headline(context):
+    context["headline"] = make_headline(
+        "Example Foods launches new products"
+    )
+
+    context["extraction"] = (
+        context["extraction"].model_copy(
+            update={
+                "primary_company_mention": "Example Foods",
+                "mention_kind": "company",
+            }
+        )
+    )
+
+
+def unlisted_verdict_response(
+    call_id="unlisted-verdict",
+    **overrides,
+):
+    data = {
+        "outcome": "unlisted",
+        "company_name": "Example Foods",
+        "ticker": None,
+        "exchange": None,
+        "link_verified": True,
+        "confidence": 0.95,
+        "evidence_urls": [],
+    }
+
+    data.update(overrides)
+
+    return verdict_response(call_id, **data)
+
+
+def test_missing_listing_is_not_unlisted_proof(context):
+    use_unlisted_headline(context)
+
+    def execute(name, args, step):
+        return make_tool_result(
+            name,
+            args,
+            step,
+            {"matches": []},
+        )
+
+    context["toolbox"].call.side_effect = execute
+
+    fake = FakeLLMClient([
+        make_response(
+            make_tool_call(
+                "lookup_listing",
+                {"query": "Example Foods"},
+                "lookup-foods",
+            )
+        ),
+        unlisted_verdict_response(),
+        make_response(
+            make_tool_call(
+                "submit_verdict",
+                make_unresolved_verdict(),
+                "fallback-verdict",
+            )
+        ),
+    ])
+
+    result = resolve(**context, llm=fake)
+
+    assert result.verdict.outcome == "unresolved"
+
+    assert "affirmative external evidence" in (
+        fake.calls[2]["messages"][-1]["content"]
+    )
+
+
+@pytest.mark.parametrize(
+    "snippet, expected_outcome",
+    [
+        (
+            "Example Foods is an unlisted company.",
+            "unlisted",
+        ),
+        (
+            "Example Foods launches new products.",
+            "unresolved",
+        ),
+        (
+            "Other Foods is an unlisted company.",
+            "unresolved",
+        ),
+    ],
+)
+def test_unlisted_status_requires_supporting_source(
+    context,
+    snippet,
+    expected_outcome,
+):
+    use_unlisted_headline(context)
+
+    def execute(name, args, step):
+        return make_tool_result(
+            name,
+            args,
+            step,
+            {
+                "results": [
+                    {
+                        "title": "Company information",
+                        "url": "https://example.com/company",
+                        "snippet": snippet,
+                    }
+                ]
+            },
+        )
+
+    context["toolbox"].call.side_effect = execute
+
+    fake = FakeLLMClient([
+        make_response(
+            make_tool_call(
+                "search_web",
+                {"query": "Example Foods listing status"},
+                "search-foods",
+            )
+        ),
+        unlisted_verdict_response(
+            evidence_urls=[
+                "https://example.com/company"
+            ],
+        ),
+        make_response(
+            make_tool_call(
+                "submit_verdict",
+                make_unresolved_verdict(),
+                "fallback-verdict",
+            )
+        ),
+    ])
+
+    result = resolve(**context, llm=fake)
+
+    assert result.verdict.outcome == expected_outcome
+
+def test_article_supports_brand_relationship(context):
+    use_brand_headline(context)
+
+    original_execute = context["toolbox"].call.side_effect
+
+    def execute(name, args, step):
+        if name == "fetch_article":
+            return make_tool_result(
+                name,
+                args,
+                step,
+                {
+                    "ok": True,
+                    "title": "Product information",
+                    "text": (
+                        "ExamplePhone is manufactured "
+                        "by Example Technologies."
+                    ),
+                },
+            )
+
+        return original_execute(name, args, step)
+
+    context["toolbox"].call.side_effect = execute
+
+    fake = FakeLLMClient([
+        lookup_response(),
+        search_brand_response(),
+        make_response(
+            make_tool_call(
+                "fetch_article",
+                {"url": "https://example.com/news"},
+                "article-1",
+            )
+        ),
+        verdict_response(
+            evidence_urls=[
+                "https://example.com/news"
+            ],
+        ),
+    ])
+
+    result = resolve(**context, llm=fake)
+
+    assert result.verdict.outcome == "resolved"
+    assert result.llm_turns == 4
+
+    assert [
+        record.tool
+        for record in result.tool_calls
+    ] == [
+        "lookup_listing",
+        "search_web",
+        "fetch_article",
+    ]
