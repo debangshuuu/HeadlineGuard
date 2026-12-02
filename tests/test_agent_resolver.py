@@ -533,7 +533,18 @@ def test_basic_tool_budget(context):
         and "Tool budget exhausted" in message["content"]
         for message in messages
     )
+    
+    assert fake.calls[1]["tool_choice"] == {
+        "type": "function",
+        "function": {
+            "name": "submit_verdict",
+        },
+    }
 
+    assert [
+        schema["function"]["name"]
+        for schema in fake.calls[1]["tools"]
+    ] == ["submit_verdict"]
 
 def test_tool_events_are_emitted(context):
     events = []
