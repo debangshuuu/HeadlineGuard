@@ -13,6 +13,7 @@ from headlineguard.models import (
 )
 from headlineguard.storage.db import get_connection, init_db
 from headlineguard.storage.decisions import (
+    StoredDecision,
     get_decision,
     list_decisions,
     save_decision,
@@ -125,7 +126,75 @@ def test_list_decisions_orders_newest_first(db_path):
     save_decision(db_path, newer)
 
     results = list_decisions(db_path)
-    assert [d.id for d in results] == ["d-new", "d-old"]
+    assert [item.decision.id for item in results] == ["d-new", "d-old"]
+
+
+def test_list_decisions_preserves_fractional_seconds_and_whole_second_rows(db_path):
+    # Save newer sub-second timestamp first, then older sub-second timestamp.
+    save_decision(
+        db_path,
+        _make_decision(
+            decision_id="d-900",
+            created_at=datetime(2026, 12, 2, 10, 0, 0, 900000, tzinfo=timezone.utc),
+        ),
+    )
+    save_decision(
+        db_path,
+        _make_decision(
+            decision_id="d-100",
+            created_at=datetime(2026, 12, 2, 10, 0, 0, 100000, tzinfo=timezone.utc),
+        ),
+    )
+
+    # Simulate legacy/default rows stored with whole-second "Z" timestamps.
+    legacy_zero = _make_decision(
+        decision_id="d-legacy-0",
+        created_at=datetime(2026, 12, 2, 10, 0, 0, tzinfo=timezone.utc),
+    )
+    legacy_next = _make_decision(
+        decision_id="d-legacy-1",
+        created_at=datetime(2026, 12, 2, 10, 0, 1, tzinfo=timezone.utc),
+    )
+    with get_connection(db_path) as conn:
+        conn.execute(
+            "INSERT INTO decisions (created_at, headline, outcome, record_json) "
+            "VALUES (?, ?, ?, ?)",
+            ("2026-12-02T10:00:00Z", legacy_zero.headline.title, "resolved", legacy_zero.model_dump_json()),
+        )
+        conn.execute(
+            "INSERT INTO decisions (created_at, headline, outcome, record_json) "
+            "VALUES (?, ?, ?, ?)",
+            ("2026-12-02T10:00:01Z", legacy_next.headline.title, "resolved", legacy_next.model_dump_json()),
+        )
+
+    results = list_decisions(db_path)
+    assert [item.decision.id for item in results] == [
+        "d-legacy-1",
+        "d-900",
+        "d-100",
+        "d-legacy-0",
+    ]
+
+
+def test_list_decisions_row_id_supports_get_and_review(db_path):
+    save_decision(
+        db_path,
+        _make_decision(decision_id="d-review", status="held", outcome="ambiguous", paper_action=None),
+    )
+
+    items = list_decisions(db_path)
+    assert len(items) == 1
+    item = items[0]
+    assert isinstance(item, StoredDecision)
+    assert get_decision(db_path, item.row_id) == item.decision
+
+    reviewed = update_human_review(
+        db_path,
+        item.row_id,
+        action="approve",
+        note="Confirmed via list",
+    )
+    assert get_decision(db_path, item.row_id) == reviewed
 
 
 def test_list_decisions_filters_by_outcome_entity_and_unreviewed(db_path):
@@ -162,9 +231,9 @@ def test_list_decisions_filters_by_outcome_entity_and_unreviewed(db_path):
         ),
     )
 
-    assert [d.id for d in list_decisions(db_path, outcome="unlisted")] == ["d3"]
-    assert [d.id for d in list_decisions(db_path, entity_name="TCS")] == ["d2"]
-    assert [d.id for d in list_decisions(db_path, unreviewed_only=True)] == ["d3", "d2"]
+    assert [item.decision.id for item in list_decisions(db_path, outcome="unlisted")] == ["d3"]
+    assert [item.decision.id for item in list_decisions(db_path, entity_name="TCS")] == ["d2"]
+    assert [item.decision.id for item in list_decisions(db_path, unreviewed_only=True)] == ["d3", "d2"]
 
 
 def test_list_decisions_supports_limit_and_offset(db_path):
@@ -178,7 +247,7 @@ def test_list_decisions_supports_limit_and_offset(db_path):
         )
 
     page = list_decisions(db_path, limit=1, offset=1)
-    assert [d.id for d in page] == ["d1"]
+    assert [item.decision.id for item in page] == ["d1"]
 
 
 def test_list_decisions_rejects_negative_pagination(db_path):
@@ -221,7 +290,7 @@ def test_update_human_review_updates_columns_and_record_json(db_path):
         ).fetchone()
     assert row["human_review_status"] == "reject"
     assert row["human_review_note"] == "Wrong subsidiary"
-    assert row["human_reviewed_at"] == "2026-12-02T12:30:00Z"
+    assert row["human_reviewed_at"] == "2026-12-02T12:30:00.000000Z"
 
 
 def test_update_human_review_raises_for_missing_decision(db_path):

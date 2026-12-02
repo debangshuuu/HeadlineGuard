@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Literal
@@ -10,11 +11,19 @@ from headlineguard.models import Decision, HumanReview, Outcome
 from headlineguard.storage.db import get_connection
 
 
+@dataclass(frozen=True)
+class StoredDecision:
+    """A stored ``Decision`` paired with its SQLite row id."""
+
+    row_id: int
+    decision: Decision
+
+
 def _format_utc(dt: datetime) -> str:
-    """Format a datetime as a UTC ISO-8601 string with trailing Z."""
+    """Format a datetime as a UTC ISO-8601 string with microseconds and trailing Z."""
     if dt.tzinfo is None:
         dt = dt.replace(tzinfo=timezone.utc)
-    return dt.astimezone(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+    return dt.astimezone(timezone.utc).strftime("%Y-%m-%dT%H:%M:%S.%fZ")
 
 
 def _extract_columns(decision: Decision) -> tuple[object, ...]:
@@ -96,7 +105,7 @@ def list_decisions(
     unreviewed_only: bool = False,
     limit: int = 100,
     offset: int = 0,
-) -> list[Decision]:
+) -> list[StoredDecision]:
     """List stored decisions ordered newest-first with optional filters."""
     if limit < 0:
         raise ValueError("limit must be non-negative")
@@ -118,14 +127,28 @@ def list_decisions(
     where = f"WHERE {' AND '.join(clauses)}" if clauses else ""
     params.extend([limit, offset])
 
+    # Normalize legacy 20-char whole-second timestamps ("...SSZ") to "...SS.000000Z"
+    # so they sort accurately alongside microsecond timestamps.
+    sort_key = (
+        "CASE WHEN length(created_at) = 20 "
+        "THEN substr(created_at, 1, 19) || '.000000Z' "
+        "ELSE created_at END"
+    )
+
     with get_connection(db_path) as conn:
         rows = conn.execute(
-            f"SELECT record_json FROM decisions {where} "
-            "ORDER BY created_at DESC, id DESC LIMIT ? OFFSET ?",
+            f"SELECT id, record_json FROM decisions {where} "
+            f"ORDER BY {sort_key} DESC, id DESC LIMIT ? OFFSET ?",
             params,
         ).fetchall()
 
-    return [Decision.model_validate_json(row["record_json"]) for row in rows]
+    return [
+        StoredDecision(
+            row_id=int(row["id"]),
+            decision=Decision.model_validate_json(row["record_json"]),
+        )
+        for row in rows
+    ]
 
 
 def update_human_review(
