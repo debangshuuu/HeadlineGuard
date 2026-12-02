@@ -1,0 +1,144 @@
+import json
+
+from headlineguard.config import Settings
+from headlineguard.llm import LLMResponse
+from headlineguard.models import (
+    Headline,
+    Review,
+    ToolCallRecord,
+    Verdict,
+)
+from headlineguard.verification.reviewer import review_verdict
+from tests.fakes import FakeLLMClient
+
+
+def make_settings() -> Settings:
+    return Settings(
+        _env_file=None,
+        reviewer_model="test/independent-reviewer",
+    )
+
+
+def make_verdict() -> Verdict:
+    return Verdict(
+        outcome="resolved",
+        company_name="Infosys Limited",
+        ticker="INFY",
+        exchange="NSE",
+        link_verified=True,
+        confidence=0.92,
+        rationale="The evidence identifies Infosys and supports the reported contract.",
+        evidence_urls=["https://example.com/infosys-contract"],
+    )
+
+
+def make_evidence() -> list[ToolCallRecord]:
+    return [
+        ToolCallRecord(
+            step=1,
+            tool="search_company_news",
+            args={"query": "Infosys contract"},
+            ok=True,
+            result_summary=(
+                "The source identifies Infosys Limited and reports the contract."
+            ),
+            duration_ms=120,
+        )
+    ]
+
+
+def make_review_response(
+    verdict: str,
+    issues: list[str] | None = None,
+    fix: str = "",
+) -> LLMResponse:
+    return LLMResponse(
+        content=json.dumps({
+            "verdict": verdict,
+            "issues": issues or [],
+            "fix": fix,
+        })
+    )
+
+
+def test_supported_proposal_returns_independent_pass():
+    headline = Headline(
+        id="headline-1",
+        title="Infosys wins a major technology contract",
+        summary="The company announced the new client agreement.",
+    )
+    fake = FakeLLMClient([make_review_response("pass")])
+
+    result = review_verdict(
+        headline,
+        make_verdict(),
+        make_evidence(),
+        make_settings(),
+        fake,
+    )
+
+    assert isinstance(result, Review)
+    assert result.verdict == "pass"
+    assert fake.calls[0]["model"] == "test/independent-reviewer"
+    assert fake.calls[0]["json_mode"] is True
+
+
+def test_reviewer_receives_headline_verdict_and_tool_evidence():
+    headline = Headline(
+        id="headline-1",
+        title="Infosys wins a major technology contract",
+        summary="The company announced the new client agreement.",
+    )
+    fake = FakeLLMClient([make_review_response("pass")])
+
+    review_verdict(
+        headline,
+        make_verdict(),
+        make_evidence(),
+        make_settings(),
+        fake,
+    )
+
+    prompt = fake.calls[0]["messages"][-1]["content"]
+    assert headline.title in prompt
+    assert headline.summary in prompt
+    assert "Infosys Limited" in prompt
+    assert "reports the contract" in prompt
+
+
+def test_resolved_proposal_without_evidence_fails_without_llm_call():
+    fake = FakeLLMClient([])
+
+    result = review_verdict(
+        Headline(id="headline-1", title="Infosys wins a contract"),
+        make_verdict(),
+        tool_calls=[],
+        settings=make_settings(),
+        llm=fake,
+    )
+
+    assert result.verdict == "fail"
+    assert result.issues
+    assert fake.calls == []
+
+
+def test_reviewer_can_flag_unsupported_proposal():
+    fake = FakeLLMClient([
+        make_review_response(
+            "fail",
+            issues=["The source does not establish the ticker."],
+            fix="Verify the listing using an exchange source.",
+        )
+    ])
+
+    result = review_verdict(
+        Headline(id="headline-1", title="Infosys wins a contract"),
+        make_verdict(),
+        make_evidence(),
+        make_settings(),
+        fake,
+    )
+
+    assert result.verdict == "fail"
+    assert "ticker" in result.issues[0]
+    assert "exchange source" in result.fix
