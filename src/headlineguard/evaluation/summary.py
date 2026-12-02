@@ -36,8 +36,24 @@ def summarize_evaluation(report: Mapping[str, Any]) -> dict[str, Any]:
     agent_per_label = agent.get("per_label")
     if not isinstance(baseline_per_label, Mapping) or not isinstance(agent_per_label, Mapping):
         raise ValueError("per-label metrics are missing")
-    if set(baseline_per_label) != set(agent_per_label):
+
+    baseline_labels = set(baseline_per_label)
+    agent_labels = set(agent_per_label)
+    agent_only_labels = agent_labels - baseline_labels
+    baseline_only_labels = baseline_labels - agent_labels
+
+    if baseline_only_labels or agent_only_labels - {"error"}:
         raise ValueError("baseline and agent must report the same sentiment labels")
+
+    # The runner adds this prediction-only bucket to the agent metrics. It is
+    # not a sentiment class, so validate it and report its count separately.
+    if "error" in agent_only_labels:
+        error_metrics = agent_per_label["error"]
+        if not isinstance(error_metrics, Mapping):
+            raise ValueError("invalid agent error-bucket metrics")
+        error_support = error_metrics.get("support")
+        if not isinstance(error_support, int) or isinstance(error_support, bool) or error_support != 0:
+            raise ValueError("agent error bucket must have zero support")
 
     label_comparisons: dict[str, dict[str, float | int]] = {}
     for label in baseline_per_label:

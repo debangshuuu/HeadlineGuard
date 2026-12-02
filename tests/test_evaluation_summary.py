@@ -1,6 +1,9 @@
+import csv
+
 import pytest
 
 from headlineguard.evaluation.metrics import classification_metrics
+from headlineguard.evaluation.runner import run_evaluation
 from headlineguard.evaluation.summary import (
     render_summary_markdown,
     summarize_evaluation,
@@ -81,6 +84,49 @@ def test_writer_creates_parent_directory_and_markdown_file(tmp_path):
         "# Sentiment Evaluation Summary"
     )
     assert summary["dataset"] == "data/golden_set.csv"
+
+
+@pytest.mark.parametrize(
+    "agent_label, expected_errors, expected_accuracy",
+    [("unclear", 0, 1.0), (None, 1, 0.0)],
+)
+def test_summary_accepts_report_from_runner_with_agent_error_bucket(
+    tmp_path,
+    agent_label,
+    expected_errors,
+    expected_accuracy,
+):
+    dataset = tmp_path / "examples.csv"
+    with dataset.open("w", newline="", encoding="utf-8") as dataset_file:
+        writer = csv.DictWriter(
+            dataset_file,
+            fieldnames=["id", "headline", "summary", "expected_sentiment"],
+        )
+        writer.writeheader()
+        writer.writerow({
+            "id": "A1",
+            "headline": "Markets remain volatile amid global uncertainty",
+            "summary": "",
+            "expected_sentiment": "unclear",
+        })
+
+    report = run_evaluation(
+        dataset,
+        lambda _headline, _summary: agent_label,
+    )
+
+    summary = summarize_evaluation(report)
+
+    assert summary["agent_prediction_errors"] == expected_errors
+    assert summary["accuracy"]["agent"] == expected_accuracy
+    assert "error" not in summary["per_label"]
+    assert set(summary["per_label"]) == {
+        "positive",
+        "negative",
+        "neutral",
+        "mixed",
+        "unclear",
+    }
 
 
 @pytest.mark.parametrize(
