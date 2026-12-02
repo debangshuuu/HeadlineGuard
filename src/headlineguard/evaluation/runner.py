@@ -17,6 +17,8 @@ SENTIMENT_LABELS: tuple[Sentiment, ...] = (
     "mixed",
     "unclear",
 )
+_PREDICTION_ERROR_LABEL = "error"
+_AGENT_METRIC_LABELS = SENTIMENT_LABELS + (_PREDICTION_ERROR_LABEL,)
 _REQUIRED_COLUMNS = {"id", "headline", "summary", "expected_sentiment"}
 AgentSentimentPredictor = Callable[[str, str | None], Sentiment | None]
 
@@ -80,9 +82,10 @@ def run_evaluation(
 
     The predictor receives each headline and optional summary. It should
     return one of the shared sentiment labels. A missing label or an
-    exception is recorded as ``unclear`` so failed predictions remain in
-    the metrics instead of being silently dropped. Exception text is not
-    written to the report.
+    exception is recorded in a separate ``error`` prediction bucket, so
+    it remains in the accuracy denominator without being confused with a
+    genuine ``unclear`` prediction. Exception text is not written to the
+    report.
 
     The result is JSON-serializable and can be written to ``output_path``.
     This function does not create an LLM client or perform network calls.
@@ -109,7 +112,7 @@ def run_evaluation(
             agent_error = type(error).__name__
 
         if agent_label is None:
-            normalized_agent_label: Sentiment = "unclear"
+            normalized_agent_label = _PREDICTION_ERROR_LABEL
             if agent_error is None:
                 agent_error = "NoLabelReturned"
         elif agent_label not in SENTIMENT_LABELS:
@@ -146,7 +149,7 @@ def run_evaluation(
                 expected, baseline_predictions, labels=SENTIMENT_LABELS
             ),
             "agent": classification_metrics(
-                expected, agent_predictions, labels=SENTIMENT_LABELS
+                expected, agent_predictions, labels=_AGENT_METRIC_LABELS
             ),
         },
         "predictions": prediction_rows,

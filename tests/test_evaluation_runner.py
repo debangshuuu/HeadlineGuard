@@ -56,7 +56,7 @@ def test_runner_compares_baseline_and_agent_and_writes_json(tmp_path):
     assert json.loads(report.read_text(encoding="utf-8")) == result
 
 
-def test_runner_counts_failed_agent_predictions_as_unclear(tmp_path):
+def test_runner_counts_failed_agent_predictions_in_error_bucket(tmp_path):
     dataset = tmp_path / "examples.csv"
     write_dataset(
         dataset,
@@ -74,10 +74,45 @@ def test_runner_counts_failed_agent_predictions_as_unclear(tmp_path):
     result = run_evaluation(dataset, failed_agent)
 
     assert result["agent_prediction_errors"] == 1
-    assert result["predictions"][0]["agent"] == "unclear"
+    assert result["predictions"][0]["agent"] == "error"
     assert result["predictions"][0]["agent_error"] == "RuntimeError"
     assert "possible secret" not in json.dumps(result)
-    assert result["metrics"]["agent"]["confusion_matrix"]["positive"]["unclear"] == 1
+    assert result["metrics"]["agent"]["confusion_matrix"]["positive"]["error"] == 1
+    assert result["metrics"]["agent"]["accuracy"] == 0.0
+    assert result["metrics"]["agent"]["total"] == 1
+
+
+@pytest.mark.parametrize("predictor", [
+    lambda _headline, _summary: None,
+    lambda _headline, _summary: "unclear",
+])
+def test_unclear_gold_only_credits_a_genuine_unclear_prediction(
+    tmp_path,
+    predictor,
+):
+    dataset = tmp_path / "examples.csv"
+    write_dataset(
+        dataset,
+        [{
+            "id": "A1",
+            "headline": "Markets remain volatile amid global uncertainty",
+            "summary": "",
+            "expected_sentiment": "unclear",
+        }],
+    )
+
+    result = run_evaluation(dataset, predictor)
+
+    metrics = result["metrics"]["agent"]
+    assert metrics["total"] == 1
+    if result["predictions"][0]["agent_error"]:
+        assert result["predictions"][0]["agent"] == "error"
+        assert metrics["accuracy"] == 0.0
+        assert metrics["confusion_matrix"]["unclear"]["error"] == 1
+    else:
+        assert result["predictions"][0]["agent"] == "unclear"
+        assert metrics["accuracy"] == 1.0
+        assert metrics["confusion_matrix"]["unclear"]["unclear"] == 1
 
 
 @pytest.mark.parametrize(
