@@ -22,6 +22,8 @@ _TITLE_RE = re.compile(r"<title[^>]*>(.*?)</title>", re.IGNORECASE | re.DOTALL)
 _DEFAULT_HEADERS = {"User-Agent": "HeadlineGuard/0.1"}
 _REDIRECT_STATUSES = frozenset({301, 302, 303, 307, 308})
 _MAX_REDIRECTS = 5
+_DEFAULT_MAX_BYTES = 1_000_000
+_CHUNK_SIZE = 65_536
 
 
 def _extract_html_title(raw_html: str) -> str:
@@ -88,11 +90,44 @@ def _validate_public_url(
     return None
 
 
+def _read_limited_html(response: Any, max_bytes: int) -> str:
+    """Read and decode ``response`` up to ``max_bytes``, raising ValueError if larger."""
+    headers = getattr(response, "headers", {}) or {}
+    content_length = headers.get("Content-Length") or headers.get("content-length")
+    if content_length is not None:
+        try:
+            if int(content_length) > max_bytes:
+                raise ValueError(f"Response body exceeds {max_bytes} bytes")
+        except ValueError as exc:
+            if "exceeds" in str(exc):
+                raise
+
+    iter_content = getattr(response, "iter_content", None)
+    if callable(iter_content):
+        chunks: list[bytes] = []
+        total = 0
+        for chunk in iter_content(chunk_size=_CHUNK_SIZE):
+            if not chunk:
+                continue
+            total += len(chunk)
+            if total > max_bytes:
+                raise ValueError(f"Response body exceeds {max_bytes} bytes")
+            chunks.append(chunk)
+        encoding = getattr(response, "encoding", None) or "utf-8"
+        return b"".join(chunks).decode(encoding, errors="replace")
+
+    raw_text = getattr(response, "text", "") or ""
+    if len(raw_text.encode("utf-8")) > max_bytes:
+        raise ValueError(f"Response body exceeds {max_bytes} bytes")
+    return raw_text
+
+
 def fetch_article(
     url: str,
     *,
     timeout_s: float = 10.0,
     max_chars: int = 8000,
+    max_bytes: int = _DEFAULT_MAX_BYTES,
     http_get: HttpGet | None = None,
     host_resolver: HostResolver | None = None,
 ) -> ArticleResult:
@@ -113,6 +148,7 @@ def fetch_article(
                 timeout=timeout_s,
                 headers=_DEFAULT_HEADERS,
                 allow_redirects=False,
+                stream=True,
             )
         except Exception as exc:
             return ArticleResult(
@@ -125,6 +161,9 @@ def fetch_article(
         headers = getattr(response, "headers", {}) or {}
         location = headers.get("Location") or headers.get("location")
         if status_code in _REDIRECT_STATUSES and location:
+            close_fn = getattr(response, "close", None)
+            if callable(close_fn):
+                close_fn()
             current_url = urljoin(current_url, str(location).strip())
             continue
         break
@@ -137,13 +176,17 @@ def fetch_article(
 
     try:
         response.raise_for_status()
-        raw_html = response.text or ""
+        raw_html = _read_limited_html(response, max_bytes)
     except Exception as exc:
         return ArticleResult(
             url=cleaned_url,
             ok=False,
             error=str(exc) or type(exc).__name__,
         )
+    finally:
+        close_fn = getattr(response, "close", None)
+        if callable(close_fn):
+            close_fn()
 
     if not raw_html.strip():
         return ArticleResult(

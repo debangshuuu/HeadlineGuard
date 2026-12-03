@@ -213,3 +213,57 @@ def test_fetch_article_handles_empty_or_unextractable_html():
     assert no_text.ok is False
     assert no_text.title == "App"
     assert no_text.error == "No article text extracted"
+
+
+def test_fetch_article_rejects_oversized_response_before_extraction(monkeypatch):
+    def fail_if_extracted(*_args, **_kwargs):
+        raise AssertionError("trafilatura.bare_extraction should not be called")
+
+    monkeypatch.setattr("trafilatura.bare_extraction", fail_if_extracted)
+
+    class _StreamingResponse:
+        status_code = 200
+        encoding = "utf-8"
+
+        def __init__(self, chunks, headers=None):
+            self._chunks = chunks
+            self.headers = headers or {}
+            self.chunks_read = 0
+            self.closed = False
+
+        def raise_for_status(self):
+            return None
+
+        def iter_content(self, chunk_size=65536):
+            for chunk in self._chunks:
+                self.chunks_read += 1
+                yield chunk
+
+        def close(self):
+            self.closed = True
+
+    header_too_big = _StreamingResponse(
+        [b"<html></html>"], headers={"Content-Length": "2048"}
+    )
+    r_header = fetch_article(
+        "https://example.com/huge-header",
+        max_bytes=100,
+        http_get=lambda _url, **_kw: header_too_big,
+        host_resolver=PUBLIC_RESOLVER,
+    )
+    assert r_header.ok is False
+    assert "exceeds 100 bytes" in (r_header.error or "")
+    assert header_too_big.chunks_read == 0
+    assert header_too_big.closed is True
+
+    stream_too_big = _StreamingResponse([b"a" * 60, b"b" * 60, b"c" * 60])
+    r_stream = fetch_article(
+        "https://example.com/huge-stream",
+        max_bytes=100,
+        http_get=lambda _url, **_kw: stream_too_big,
+        host_resolver=PUBLIC_RESOLVER,
+    )
+    assert r_stream.ok is False
+    assert "exceeds 100 bytes" in (r_stream.error or "")
+    assert stream_too_big.chunks_read == 2
+    assert stream_too_big.closed is True
