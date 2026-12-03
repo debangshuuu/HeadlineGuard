@@ -33,7 +33,7 @@ def listings_csv(tmp_path):
 
 
 def test_normalize_company_name_strips_suffixes_and_punctuation():
-    assert normalize_company_name("Maruti Suzuki India Limited") == "maruti suzuki"
+    assert normalize_company_name("Maruti Suzuki India Limited") == "maruti suzuki india"
     assert normalize_company_name("Larsen & Toubro Ltd.") == "larsen and toubro"
     assert normalize_company_name("Parle Agro Private Limited") == "parle agro"
 
@@ -51,7 +51,26 @@ def test_lookup_by_company_name_without_suffixes(listings_csv):
     matches = lookup_listing("Maruti Suzuki", listings_path=listings_csv)
     assert matches[0].symbol == "MARUTI"
     assert matches[0].company_name == "Maruti Suzuki India Limited"
-    assert matches[0].score >= 98.0
+    assert matches[0].score >= 90.0
+
+
+def test_lookup_preserves_india_token_when_ranking_candidates(tmp_path):
+    path = tmp_path / "india_candidates.csv"
+    with path.open("w", encoding="utf-8", newline="") as handle:
+        writer = csv.writer(handle)
+        writer.writerow(["symbol", "company_name", "exchange", "isin"])
+        writer.writerow(["ACME", "Acme Limited", "NSE", ""])
+        writer.writerow(["ACMEIND", "Acme India Limited", "BSE", ""])
+        writer.writerow(["MARUTI", "Maruti Suzuki India Limited", "NSE", ""])
+
+    matches = lookup_listing("Acme India", listings_path=path)
+    assert matches[0].company_name == "Acme India Limited"
+    assert matches[0].exchange == "BSE"
+    assert matches[0].score > matches[1].score
+
+    maruti_matches = lookup_listing("Maruti Suzuki", listings_path=path)
+    assert maruti_matches[0].symbol == "MARUTI"
+    assert maruti_matches[0].company_name == "Maruti Suzuki India Limited"
 
 
 def test_lookup_handles_ampersand_and_fuzzy_typos(listings_csv):
@@ -78,6 +97,35 @@ def test_lookup_returns_empty_for_blank_or_unrelated_queries(listings_csv):
 def test_lookup_missing_file_raises(tmp_path):
     with pytest.raises(FileNotFoundError):
         lookup_listing("Infosys", listings_path=tmp_path / "missing.csv")
+
+
+def test_lookup_invalid_header_raises_clear_error(tmp_path):
+    path = tmp_path / "bad_header.csv"
+    with path.open("w", encoding="utf-8", newline="") as handle:
+        writer = csv.writer(handle)
+        writer.writerow(["ticker", "name", "market"])
+        writer.writerow(["INFY", "Infosys Limited", "NSE"])
+
+    with pytest.raises(ValueError) as exc_info:
+        lookup_listing("Infosys", listings_path=path)
+
+    message = str(exc_info.value)
+    assert "symbol" in message
+    assert "company_name" in message
+    assert "exchange" in message
+
+
+def test_lookup_allows_optional_isin(tmp_path):
+    path = tmp_path / "no_isin.csv"
+    with path.open("w", encoding="utf-8", newline="") as handle:
+        writer = csv.writer(handle)
+        writer.writerow(["symbol", "company_name", "exchange"])
+        writer.writerow(["INFY", "Infosys Limited", "NSE"])
+
+    matches = lookup_listing("Infosys", listings_path=path)
+    assert len(matches) == 1
+    assert matches[0].symbol == "INFY"
+    assert matches[0].isin is None
 
 
 def test_listing_index_deduplicates_and_respects_limit(tmp_path):

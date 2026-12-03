@@ -20,7 +20,6 @@ _CORP_SUFFIXES = frozenset(
         "corporation",
         "inc",
         "incorporated",
-        "india",
         "limited",
         "llp",
         "ltd",
@@ -29,6 +28,8 @@ _CORP_SUFFIXES = frozenset(
         "pvt",
     }
 )
+
+_REQUIRED_COLUMNS = ("symbol", "company_name", "exchange")
 
 _NON_ALNUM_RE = re.compile(r"[^a-z0-9\s]+")
 _WHITESPACE_RE = re.compile(r"\s+")
@@ -77,6 +78,14 @@ class ListingIndex:
         rows: list[_IndexedListing] = []
         with path.open("r", encoding="utf-8", newline="") as handle:
             reader = csv.DictReader(handle)
+            fieldnames = set(reader.fieldnames or ())
+            missing = [col for col in _REQUIRED_COLUMNS if col not in fieldnames]
+            if missing:
+                raise ValueError(
+                    f"Listings CSV {path} is missing required column(s): "
+                    f"{', '.join(missing)}"
+                )
+
             for raw in reader:
                 symbol = (raw.get("symbol") or "").strip().upper()
                 company_name = (raw.get("company_name") or "").strip()
