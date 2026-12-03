@@ -93,6 +93,17 @@ def _default_host_resolver(hostname: str, *, timeout_s: float = 10.0) -> list[st
         raise TimeoutError(f"DNS resolution timed out after {timeout_s}s") from exc
 
 
+def _canonical_hostname(hostname: str) -> str:
+    """Return the canonical lowercase ASCII (IDNA/Punycode) hostname."""
+    cleaned = hostname.strip().rstrip(".")
+    if not cleaned:
+        return ""
+    try:
+        return cleaned.encode("idna").decode("ascii").lower()
+    except UnicodeError:
+        return cleaned.lower()
+
+
 def _resolve_and_validate_public_url(
     url: str,
     *,
@@ -104,31 +115,35 @@ def _resolve_and_validate_public_url(
     if parsed.scheme not in ("http", "https") or not parsed.netloc:
         return "Invalid HTTP/HTTPS URL", None, []
 
-    hostname = parsed.hostname
-    if not hostname:
+    raw_hostname = parsed.hostname
+    if not raw_hostname:
         return "Invalid HTTP/HTTPS URL", None, []
 
     try:
-        ipaddress.ip_address(hostname)
+        ipaddress.ip_address(raw_hostname)
     except ValueError:
+        canonical_host = _canonical_hostname(raw_hostname)
+        if not canonical_host:
+            return "Invalid HTTP/HTTPS URL", None, []
         try:
             ips = (
-                resolver(hostname)
+                resolver(canonical_host)
                 if resolver is not None
-                else _default_host_resolver(hostname, timeout_s=timeout_s)
+                else _default_host_resolver(canonical_host, timeout_s=timeout_s)
             )
         except OSError as exc:
-            return f"Could not resolve host '{hostname}': {exc}", hostname, []
+            return f"Could not resolve host '{canonical_host}': {exc}", canonical_host, []
         if not ips:
-            return f"Could not resolve host '{hostname}'", hostname, []
+            return f"Could not resolve host '{canonical_host}'", canonical_host, []
     else:
-        ips = [hostname]
+        canonical_host = raw_hostname
+        ips = [raw_hostname]
 
     for ip in ips:
         if not _is_public_ip(ip):
-            return f"Blocked non-public destination: {hostname}", hostname, []
+            return f"Blocked non-public destination: {canonical_host}", canonical_host, []
 
-    return None, hostname, ips
+    return None, canonical_host, ips
 
 
 def _connect_to_vetted_ips(
@@ -173,11 +188,15 @@ def _pinned_create_connection(
     host, port = address
     mapping: dict[str, list[str]] | None = getattr(_PINNED_HOSTS, "mapping", None)
     if mapping is not None:
-        vetted_ips = mapping.get(host.lower())
-        if vetted_ips is not None:
-            return _connect_to_vetted_ips(
-                vetted_ips, port, timeout, source_address, socket_options
+        canonical_host = _canonical_hostname(host)
+        vetted_ips = mapping.get(canonical_host)
+        if vetted_ips is None:
+            raise OSError(
+                f"Blocked unvetted connection target during active fetch: {host}"
             )
+        return _connect_to_vetted_ips(
+            vetted_ips, port, timeout, source_address, socket_options
+        )
     return _ORIG_CREATE_CONNECTION(
         address,
         timeout=timeout,
@@ -198,10 +217,11 @@ def _ensure_pinned_connection_hook() -> None:
 
 @contextmanager
 def _pin_host_ips(hostname: str, vetted_ips: list[str]) -> Iterator[None]:
-    """Bind ``hostname`` to ``vetted_ips`` on the current thread for urllib3."""
+    """Bind canonical ``hostname`` to ``vetted_ips`` on the current thread for urllib3."""
     _ensure_pinned_connection_hook()
     prev = getattr(_PINNED_HOSTS, "mapping", None)
-    _PINNED_HOSTS.mapping = {hostname.lower(): list(vetted_ips)}
+    canonical_host = _canonical_hostname(hostname)
+    _PINNED_HOSTS.mapping = {canonical_host: list(vetted_ips)}
     try:
         yield
     finally:

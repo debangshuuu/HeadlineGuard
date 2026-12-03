@@ -7,7 +7,12 @@ import time
 import pytest
 import requests
 
-from headlineguard.tools.article import _DNS_MAX_WORKERS, fetch_article
+from headlineguard.tools.article import (
+    _DNS_MAX_WORKERS,
+    _pin_host_ips,
+    _pinned_create_connection,
+    fetch_article,
+)
 
 PUBLIC_RESOLVER = lambda _host: ["93.184.216.34"]  # noqa: E731
 
@@ -424,6 +429,82 @@ def test_fetch_article_ignores_environment_proxies(monkeypatch):
     assert connected_addresses == [("93.184.216.34", 80)]
     assert result.ok is True
     assert result.title == "Direct"
+
+
+def test_fetch_article_pins_idna_hostname_to_vetted_ip(monkeypatch):
+    resolved_hosts = []
+    connected_addresses = []
+    captured_request = bytearray()
+
+    def idna_getaddrinfo(host, *_args, **_kwargs):
+        resolved_hosts.append(host)
+        ip = "93.184.216.34" if len(resolved_hosts) == 1 else "127.0.0.1"
+        return [(socket.AF_INET, socket.SOCK_STREAM, socket.IPPROTO_TCP, "", (ip, 0))]
+
+    client_sock, server_sock = socket.socketpair()
+    body = (
+        b"<html><head><title>IDNA Pinned</title></head>"
+        b"<body><article><p>Connected to vetted IDNA IP.</p></article></body></html>"
+    )
+    http_response = (
+        b"HTTP/1.1 200 OK\r\n"
+        b"Content-Type: text/html; charset=utf-8\r\n"
+        + f"Content-Length: {len(body)}\r\n".encode("ascii")
+        + b"Connection: close\r\n\r\n"
+        + body
+    )
+
+    def serve_once():
+        with server_sock:
+            server_sock.settimeout(2.0)
+            while b"\r\n\r\n" not in captured_request:
+                chunk = server_sock.recv(4096)
+                if not chunk:
+                    break
+                captured_request.extend(chunk)
+            server_sock.sendall(http_response)
+
+    server_thread = threading.Thread(target=serve_once, daemon=True)
+    server_thread.start()
+
+    class _IdnaFakeSocket:
+        def __init__(self, *_args, **_kwargs):
+            self._sock = client_sock
+
+        def setsockopt(self, *_args, **_kwargs):
+            return None
+
+        def connect(self, address):
+            connected_addresses.append(address)
+
+        def __getattr__(self, name):
+            return getattr(self._sock, name)
+
+    monkeypatch.setattr("socket.getaddrinfo", idna_getaddrinfo)
+    monkeypatch.setattr("socket.socket", _IdnaFakeSocket)
+
+    result = fetch_article("http://bücher.example.com/story", timeout_s=2.0)
+    server_thread.join(timeout=2.0)
+
+    assert resolved_hosts == ["xn--bcher-kva.example.com"]
+    assert connected_addresses == [("93.184.216.34", 80)]
+    assert b"Host: xn--bcher-kva.example.com" in bytes(captured_request)
+    assert result.ok is True
+    assert result.title == "IDNA Pinned"
+
+
+def test_pinned_connection_fails_closed_on_unvetted_host(monkeypatch):
+    def fail_if_orig_called(*_args, **_kwargs):
+        raise AssertionError("Should not fall back to unvetted connection")
+
+    monkeypatch.setattr(
+        "headlineguard.tools.article._ORIG_CREATE_CONNECTION",
+        fail_if_orig_called,
+    )
+
+    with _pin_host_ips("allowed.example.com", ["93.184.216.34"]):
+        with pytest.raises(OSError, match="Blocked unvetted connection target"):
+            _pinned_create_connection(("other.example.com", 80))
 
 
 def test_repeated_slow_dns_lookups_stay_bounded(monkeypatch):
