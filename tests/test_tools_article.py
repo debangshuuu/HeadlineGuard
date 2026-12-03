@@ -1,13 +1,18 @@
 """Tests for headlineguard.tools.article."""
 
+import pytest
 import requests
 
 from headlineguard.tools.article import fetch_article
 
+PUBLIC_RESOLVER = lambda _host: ["93.184.216.34"]  # noqa: E731
+
 
 class _FakeResponse:
-    def __init__(self, text="", status_error=None):
+    def __init__(self, text="", status_code=200, headers=None, status_error=None):
         self.text = text
+        self.status_code = status_code
+        self.headers = headers or {}
         self._status_error = status_error
 
     def raise_for_status(self):
@@ -33,11 +38,17 @@ def test_fetch_article_extracts_title_and_text():
         calls.append((url, kwargs))
         return _FakeResponse(text=html)
 
-    result = fetch_article("  https://example.com/news/parle  ", timeout_s=5.0, http_get=fake_get)
+    result = fetch_article(
+        "  https://example.com/news/parle  ",
+        timeout_s=5.0,
+        http_get=fake_get,
+        host_resolver=PUBLIC_RESOLVER,
+    )
 
     assert len(calls) == 1
     assert calls[0][0] == "https://example.com/news/parle"
     assert calls[0][1]["timeout"] == 5.0
+    assert calls[0][1]["allow_redirects"] is False
     assert result.ok is True
     assert result.url == "https://example.com/news/parle"
     assert result.title == "Parle Agro expands beverage line"
@@ -53,6 +64,7 @@ def test_fetch_article_truncates_to_max_chars():
         "https://example.com/long",
         max_chars=50,
         http_get=lambda _url, **_kw: _FakeResponse(text=html),
+        host_resolver=PUBLIC_RESOLVER,
     )
 
     assert result.ok is True
@@ -68,11 +80,96 @@ def test_fetch_article_rejects_invalid_urls_without_http_call():
         return _FakeResponse(text="")
 
     for bad_url in ("", "not-a-url", "ftp://example.com/file"):
-        result = fetch_article(bad_url, http_get=fake_get)
+        result = fetch_article(bad_url, http_get=fake_get, host_resolver=PUBLIC_RESOLVER)
         assert result.ok is False
         assert "Invalid HTTP/HTTPS URL" in (result.error or "")
 
     assert called is False
+
+
+@pytest.mark.parametrize(
+    "blocked_url",
+    [
+        "http://127.0.0.1/admin",
+        "http://10.0.0.1/internal",
+        "http://169.254.169.254/latest/meta-data/",
+        "http://192.168.1.10/status",
+        "http://[::1]/secret",
+    ],
+)
+def test_fetch_article_blocks_private_ip_destinations_before_request(blocked_url):
+    called = False
+
+    def fake_get(_url, **_kw):
+        nonlocal called
+        called = True
+        return _FakeResponse(text="should not be fetched")
+
+    result = fetch_article(blocked_url, http_get=fake_get)
+    assert called is False
+    assert result.ok is False
+    assert "Blocked non-public destination" in (result.error or "")
+
+
+def test_fetch_article_blocks_dns_resolving_to_private_ip_before_request():
+    called = False
+
+    def fake_get(_url, **_kw):
+        nonlocal called
+        called = True
+        return _FakeResponse(text="should not be fetched")
+
+    result = fetch_article(
+        "https://internal.example.com/report",
+        http_get=fake_get,
+        host_resolver=lambda _host: ["127.0.0.1"],
+    )
+    assert called is False
+    assert result.ok is False
+    assert "Blocked non-public destination" in (result.error or "")
+
+
+def test_fetch_article_checks_redirect_hops_and_blocks_private_target():
+    calls = []
+
+    def fake_get(url, **_kw):
+        calls.append(url)
+        return _FakeResponse(
+            status_code=302,
+            headers={"Location": "http://169.254.169.254/latest/meta-data/"},
+        )
+
+    result = fetch_article(
+        "https://example.com/redirect",
+        http_get=fake_get,
+        host_resolver=PUBLIC_RESOLVER,
+    )
+    assert calls == ["https://example.com/redirect"]
+    assert result.ok is False
+    assert "Blocked non-public destination" in (result.error or "")
+
+
+def test_fetch_article_follows_public_redirect():
+    calls = []
+    html = "<html><head><title>Final</title></head><body><article><p>Final article body.</p></article></body></html>"
+
+    def fake_get(url, **_kw):
+        calls.append(url)
+        if url == "https://example.com/start":
+            return _FakeResponse(
+                status_code=301,
+                headers={"Location": "https://news.example.com/final"},
+            )
+        return _FakeResponse(text=html)
+
+    result = fetch_article(
+        "https://example.com/start",
+        http_get=fake_get,
+        host_resolver=PUBLIC_RESOLVER,
+    )
+    assert calls == ["https://example.com/start", "https://news.example.com/final"]
+    assert result.ok is True
+    assert result.title == "Final"
 
 
 def test_fetch_article_handles_http_and_network_errors():
@@ -80,6 +177,7 @@ def test_fetch_article_handles_http_and_network_errors():
     r1 = fetch_article(
         "https://example.com/404",
         http_get=lambda _url, **_kw: _FakeResponse(status_error=http_err),
+        host_resolver=PUBLIC_RESOLVER,
     )
     assert r1.ok is False
     assert "404 Not Found" in (r1.error or "")
@@ -87,7 +185,11 @@ def test_fetch_article_handles_http_and_network_errors():
     def raise_timeout(_url, **_kw):
         raise requests.Timeout("timed out")
 
-    r2 = fetch_article("https://example.com/slow", http_get=raise_timeout)
+    r2 = fetch_article(
+        "https://example.com/slow",
+        http_get=raise_timeout,
+        host_resolver=PUBLIC_RESOLVER,
+    )
     assert r2.ok is False
     assert "timed out" in (r2.error or "")
 
@@ -96,13 +198,17 @@ def test_fetch_article_handles_empty_or_unextractable_html():
     empty = fetch_article(
         "https://example.com/empty",
         http_get=lambda _url, **_kw: _FakeResponse(text="   "),
+        host_resolver=PUBLIC_RESOLVER,
     )
     assert empty.ok is False
     assert empty.error == "Empty response body"
 
     no_text = fetch_article(
         "https://example.com/js-only",
-        http_get=lambda _url, **_kw: _FakeResponse(text="<html><head><title>App</title></head><body></body></html>"),
+        http_get=lambda _url, **_kw: _FakeResponse(
+            text="<html><head><title>App</title></head><body></body></html>"
+        ),
+        host_resolver=PUBLIC_RESOLVER,
     )
     assert no_text.ok is False
     assert no_text.title == "App"
