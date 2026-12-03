@@ -50,12 +50,13 @@ def is_fact_fresh(
     ttl_days: int = 30,
     now: datetime | None = None,
 ) -> bool:
-    """Return True if ``verified_at`` is within ``ttl_days`` of ``now``."""
+    """Return True if ``verified_at`` is between 0 and ``ttl_days`` before ``now``."""
     if ttl_days < 0:
         raise ValueError("ttl_days must be non-negative")
     reference = _ensure_utc(now or datetime.now(timezone.utc))
     verified = _ensure_utc(verified_at)
-    return (reference - verified) <= timedelta(days=ttl_days)
+    age = reference - verified
+    return timedelta(0) <= age <= timedelta(days=ttl_days)
 
 
 def save_entity_fact(
@@ -70,6 +71,8 @@ def save_entity_fact(
     normalized = normalize_company_name(cleaned_name)
     if not cleaned_name or not normalized:
         raise ValueError("entity_name must not be blank")
+    if fact.listed and (not fact.ticker or not fact.exchange):
+        raise ValueError("Listed EntityFact must include both ticker and exchange")
 
     with get_connection(db_path) as conn:
         cur = conn.execute(

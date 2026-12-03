@@ -44,8 +44,10 @@ def _make_fact(
 
 def test_is_fact_fresh_respects_ttl_boundary():
     now = datetime(2026, 12, 31, 10, 0, tzinfo=timezone.utc)
+    assert is_fact_fresh(now, ttl_days=30, now=now) is True
     assert is_fact_fresh(now - timedelta(days=30), ttl_days=30, now=now) is True
     assert is_fact_fresh(now - timedelta(days=30, seconds=1), ttl_days=30, now=now) is False
+    assert is_fact_fresh(now + timedelta(days=365), ttl_days=30, now=now) is False
 
     with pytest.raises(ValueError):
         is_fact_fresh(now, ttl_days=-1, now=now)
@@ -133,6 +135,17 @@ def test_save_blank_name_raises_and_blank_lookup_returns_empty(db_path):
         save_entity_fact(db_path, "   ", _make_fact())
 
     assert lookup_entity_facts(db_path, "   ") == []
+
+
+def test_save_listed_fact_requires_ticker_and_exchange(db_path):
+    missing_exchange = _make_fact(
+        company_name="Infosys Limited",
+        listed=True,
+        ticker="INFY",
+        exchange=None,
+    )
+    with pytest.raises(ValueError, match="ticker and exchange"):
+        save_entity_fact(db_path, "Infosys", missing_exchange)
 
 
 def test_lookup_handles_legacy_single_evidence_url_and_whole_second_timestamp(db_path):
