@@ -249,6 +249,10 @@ def _render_analyze_tab(settings: Settings) -> None:
 def _render_history_tab(settings: Settings) -> None:
     st.subheader("Decision History & Human Review")
 
+    flash = st.session_state.pop("review_flash", None)
+    if flash:
+        st.success(flash)
+
     f1, f2 = st.columns([2, 1])
     outcome_choice = f1.selectbox(
         "Filter by outcome",
@@ -316,13 +320,15 @@ def _render_history_tab(settings: Settings) -> None:
                 action=action,  # type: ignore[arg-type]
                 note=note,
             )
-            st.success(
-                f"Saved human review (`{updated.human_review.action}`) for decision #{selected.row_id}."
-            )
-            selected = StoredDecision(row_id=selected.row_id, decision=updated)
         except Exception:
             logger.exception("Failed to save human review.")
             st.error("Could not save human review. Check application logs.")
+        else:
+            st.session_state["review_flash"] = (
+                f"Saved human review (`{updated.human_review.action}`) "
+                f"for decision #{selected.row_id}."
+            )
+            st.rerun()
 
     _render_decision(selected.decision, selected.row_id)
 
@@ -330,7 +336,7 @@ def _render_history_tab(settings: Settings) -> None:
 def _render_statistics_tab(settings: Settings) -> None:
     st.subheader("Evaluation & Autonomy Statistics")
     try:
-        items = load_decision_history(settings.db_path, limit=1000)
+        items = load_decision_history(settings.db_path, limit=None)
     except Exception:
         logger.exception("Failed to load statistics.")
         st.error("Could not load statistics. Check application logs.")

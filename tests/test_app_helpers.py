@@ -366,3 +366,103 @@ def test_streamlit_ui_renders_history_review_and_statistics(tmp_path, monkeypatc
     assert reloaded is not None and reloaded.human_review is not None
     assert reloaded.human_review.action == "approve"
     assert reloaded.human_review.note == "Verified private entity"
+    assert at.dataframe[0].value["human_review"].tolist() == ["approve"]
+
+
+def test_streamlit_ui_refreshes_unreviewed_filter_immediately(tmp_path, monkeypatch):
+    from streamlit.testing.v1 import AppTest
+
+    db_path = tmp_path / "ui_unrev.db"
+    settings = Settings(
+        db_path=str(db_path),
+        listings_path=str(REPO_ROOT / "data" / "listings.csv"),
+        cache_dir=str(tmp_path / "cache"),
+    )
+    load_decision_history(db_path)
+    save_decision(
+        db_path,
+        Decision(
+            id="dec-unrev-1",
+            run_id="run-unrev-1",
+            headline=make_headline("Hathaway Industries signs deal"),
+            verdict=Verdict(
+                outcome="ambiguous",
+                confidence=0.6,
+                rationale="Ambiguous entity.",
+                evidence_urls=[],
+            ),
+            status="held",
+            reason_code="AMBIGUOUS_ENTITY",
+            reason_text="Needs human review.",
+            created_at=datetime(2026, 12, 3, 12, 0, tzinfo=timezone.utc),
+        ),
+    )
+
+    monkeypatch.setattr("headlineguard.config.get_settings", lambda: settings)
+
+    at = AppTest.from_file(str(REPO_ROOT / "app" / "streamlit_app.py"), default_timeout=15)
+    at.run()
+    at.checkbox(key="history_unreviewed_only").check().run()
+    assert len(at.dataframe) == 1
+
+    save_review_btn = next(b for b in at.button if b.label == "Save Review")
+    save_review_btn.click().run()
+
+    assert not at.exception
+    assert len(at.dataframe) == 0
+    assert any("No matching decisions recorded yet." in el.value for el in at.info)
+
+
+def test_statistics_cover_more_than_1000_decisions(tmp_path, monkeypatch):
+    from streamlit.testing.v1 import AppTest
+
+    db_path = tmp_path / "ui_1005.db"
+    settings = Settings(
+        db_path=str(db_path),
+        listings_path=str(REPO_ROOT / "data" / "listings.csv"),
+        cache_dir=str(tmp_path / "cache"),
+    )
+    load_decision_history(db_path)
+
+    sample_decision = Decision(
+        id="dec-bulk",
+        run_id="run-bulk",
+        headline=make_headline("Infosys wins deal"),
+        verdict=Verdict(
+            outcome="resolved",
+            company_name="Infosys Limited",
+            ticker="INFY",
+            exchange="NSE",
+            link_verified=True,
+            confidence=0.9,
+            rationale="Verified.",
+            evidence_urls=["https://example.com/1"],
+        ),
+        status="signal",
+        reason_code="SIGNAL_OK",
+        reason_text="Verified.",
+        paper_action="BUY",
+        created_at=datetime(2026, 12, 3, 12, 0, tzinfo=timezone.utc),
+    )
+    record_json = sample_decision.model_dump_json()
+
+    from headlineguard.storage.db import get_connection
+
+    with get_connection(db_path) as conn:
+        conn.executemany(
+            "INSERT INTO decisions (created_at, headline, outcome, record_json) "
+            "VALUES (?, ?, ?, ?)",
+            [
+                ("2026-12-03T12:00:00.000000Z", "Infosys wins deal", "resolved", record_json)
+                for _ in range(1005)
+            ],
+        )
+
+    assert len(load_decision_history(db_path, limit=None)) == 1005
+
+    monkeypatch.setattr("headlineguard.config.get_settings", lambda: settings)
+    at = AppTest.from_file(str(REPO_ROOT / "app" / "streamlit_app.py"), default_timeout=15)
+    at.run()
+
+    assert not at.exception
+    assert any(m.label == "Total Decisions" and m.value == "1005" for m in at.metric)

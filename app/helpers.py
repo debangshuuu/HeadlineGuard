@@ -113,7 +113,7 @@ def load_decision_history(
     *,
     outcome: Outcome | None = None,
     unreviewed_only: bool = False,
-    limit: int = 200,
+    limit: int | None = 200,
 ) -> list[StoredDecision]:
     """Initialize DB if needed and return stored decisions newest-first."""
     init_db(db_path)
