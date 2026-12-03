@@ -137,6 +137,17 @@ def lookup_entity_facts(
             """,
             (normalized,),
         ).fetchall()
+        if not rows:
+            rows = conn.execute(
+                f"""
+                SELECT company_name, ticker, exchange, relationship,
+                       evidence_url, verified_at
+                  FROM entity_facts
+                 WHERE normalized_name LIKE ?
+                 ORDER BY {sort_key} DESC, id DESC
+                """,
+                (f"{normalized} %",),
+            ).fetchall()
 
     facts: list[EntityFact] = []
     for row in rows:

@@ -65,13 +65,25 @@ def normalize_company_name(name: str) -> str:
 class ListingIndex:
     """In-memory index over NSE/BSE company listings for fast fuzzy lookup."""
 
-    def __init__(self, rows: list[_IndexedListing]) -> None:
-        self._rows = rows
+    def __init__(self, source: str | Path | list[_IndexedListing]) -> None:
+        if isinstance(source, (str, Path)):
+            self._rows = self._load_rows(Path(source))
+        else:
+            self._rows = list(source)
+
+        self._by_symbol: dict[str, list[_IndexedListing]] = {}
+        for row in self._rows:
+            self._by_symbol.setdefault(row.symbol, []).append(row)
+        for symbol_rows in self._by_symbol.values():
+            symbol_rows.sort(key=lambda r: _EXCHANGE_PRIORITY[r.exchange])
 
     @classmethod
     def from_csv(cls, csv_path: str | Path) -> ListingIndex:
         """Load listings from a CSV with symbol, company_name, exchange[, isin]."""
-        path = Path(csv_path)
+        return cls(cls._load_rows(Path(csv_path)))
+
+    @staticmethod
+    def _load_rows(path: Path) -> list[_IndexedListing]:
         if not path.is_file():
             raise FileNotFoundError(f"Listings file not found: {path}")
 
@@ -90,7 +102,7 @@ class ListingIndex:
                 symbol = (raw.get("symbol") or "").strip().upper()
                 company_name = (raw.get("company_name") or "").strip()
                 exchange = (raw.get("exchange") or "").strip().upper()
-                isin = (raw.get("isin") or "").strip() or None
+                isin = (raw.get("isin") or "").strip().upper() or None
 
                 if not symbol or not company_name or exchange not in _EXCHANGE_PRIORITY:
                     continue
@@ -105,7 +117,64 @@ class ListingIndex:
                         normalized_name=normalize_company_name(company_name),
                     )
                 )
-        return cls(rows)
+        return rows
+
+    def _find_row(
+        self,
+        ticker: str,
+        exchange: str | None = None,
+    ) -> _IndexedListing | None:
+        rows = self._by_symbol.get(ticker.strip().upper())
+        if not rows:
+            return None
+        if exchange is None:
+            return rows[0]
+        target_exchange = exchange.strip().upper()
+        for row in rows:
+            if row.exchange == target_exchange:
+                return row
+        return None
+
+    def exists(self, ticker: str) -> bool:
+        """Return True if ``ticker`` exists in the listing index."""
+        return ticker.strip().upper() in self._by_symbol
+
+    def get(
+        self,
+        ticker: str,
+        exchange: str | None = None,
+    ) -> ListingMatch | None:
+        """Return the ``ListingMatch`` for ``ticker`` (and optional ``exchange``)."""
+        row = self._find_row(ticker, exchange)
+        if row is None:
+            return None
+        return ListingMatch(
+            symbol=row.symbol,
+            company_name=row.company_name,
+            exchange=row.exchange,
+            isin=row.isin,
+            score=100.0,
+        )
+
+    def name_matches(
+        self,
+        ticker: str,
+        company_name: str,
+        exchange: str | None = None,
+    ) -> bool:
+        """Return True if ``company_name`` matches the same listing record as ``get()``."""
+        row = self._find_row(ticker, exchange)
+        if row is None:
+            return False
+        query_clean = _clean_text(company_name)
+        query_norm = normalize_company_name(company_name)
+        if not query_clean:
+            return False
+        if query_clean == row.clean_name:
+            return True
+        if query_norm and query_norm == row.normalized_name:
+            return True
+        return bool(query_norm and fuzz.WRatio(query_norm, row.normalized_name) >= 85.0)
 
     def search(
         self,
