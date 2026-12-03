@@ -12,8 +12,8 @@ class _FakeDDGS:
         self.error = error
         self.calls = []
 
-    def text(self, query, *, region="in-en", max_results=5):
-        self.calls.append((query, region, max_results))
+    def text(self, query, *, region="in-en", max_results=5, backend=None):
+        self.calls.append((query, region, max_results, backend))
         if self.error is not None:
             raise self.error
         return self.responses
@@ -52,7 +52,7 @@ def test_search_web_maps_deduplicates_and_respects_limit():
 
     results = search_web("  Parle Agro  ", region="in-en", max_results=2, client=client)
 
-    assert client.calls == [("Parle Agro", "in-en", 2)]
+    assert client.calls == [("Parle Agro", "in-en", 2, "duckduckgo")]
     assert results == [
         SearchResult(
             title="Parle Agro About",

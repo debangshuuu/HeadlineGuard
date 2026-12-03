@@ -26,6 +26,7 @@ def search_web(
         cleaned,
         region=region,
         max_results=max_results,
+        backend="duckduckgo",
     )
 
     results: list[SearchResult] = []
