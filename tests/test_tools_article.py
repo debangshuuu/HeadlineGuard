@@ -1,11 +1,13 @@
 """Tests for headlineguard.tools.article."""
 
+import socket
 import threading
+import time
 
 import pytest
 import requests
 
-from headlineguard.tools.article import fetch_article
+from headlineguard.tools.article import _DNS_MAX_WORKERS, fetch_article
 
 PUBLIC_RESOLVER = lambda _host: ["93.184.216.34"]  # noqa: E731
 
@@ -297,3 +299,101 @@ def test_fetch_article_times_out_on_slow_dns(monkeypatch):
     assert called_http is False
     assert result.ok is False
     assert "DNS resolution timed out" in (result.error or "")
+
+
+def test_fetch_article_pins_vetted_ip_against_dns_rebinding(monkeypatch):
+    getaddrinfo_calls = 0
+    connected_addresses = []
+    captured_request = bytearray()
+
+    def rebinding_getaddrinfo(host, *_args, **_kwargs):
+        nonlocal getaddrinfo_calls
+        getaddrinfo_calls += 1
+        ip = "93.184.216.34" if getaddrinfo_calls == 1 else "127.0.0.1"
+        return [(socket.AF_INET, socket.SOCK_STREAM, socket.IPPROTO_TCP, "", (ip, 0))]
+
+    client_sock, server_sock = socket.socketpair()
+    body = (
+        b"<html><head><title>Pinned</title></head>"
+        b"<body><article><p>Connected using vetted IP.</p></article></body></html>"
+    )
+    http_response = (
+        b"HTTP/1.1 200 OK\r\n"
+        b"Content-Type: text/html; charset=utf-8\r\n"
+        + f"Content-Length: {len(body)}\r\n".encode("ascii")
+        + b"Connection: close\r\n\r\n"
+        + body
+    )
+
+    def serve_once():
+        with server_sock:
+            server_sock.settimeout(2.0)
+            while b"\r\n\r\n" not in captured_request:
+                chunk = server_sock.recv(4096)
+                if not chunk:
+                    break
+                captured_request.extend(chunk)
+            server_sock.sendall(http_response)
+
+    server_thread = threading.Thread(target=serve_once, daemon=True)
+    server_thread.start()
+
+    class _PinnedFakeSocket:
+        def __init__(self, *_args, **_kwargs):
+            self._sock = client_sock
+
+        def setsockopt(self, *_args, **_kwargs):
+            return None
+
+        def connect(self, address):
+            connected_addresses.append(address)
+
+        def __getattr__(self, name):
+            return getattr(self._sock, name)
+
+    monkeypatch.setattr("socket.getaddrinfo", rebinding_getaddrinfo)
+    monkeypatch.setattr("socket.socket", _PinnedFakeSocket)
+
+    result = fetch_article("http://rebind.example.com/story", timeout_s=2.0)
+    server_thread.join(timeout=2.0)
+
+    assert getaddrinfo_calls == 1
+    assert connected_addresses == [("93.184.216.34", 80)]
+    assert b"Host: rebind.example.com" in bytes(captured_request)
+    assert result.ok is True
+    assert result.title == "Pinned"
+
+
+def test_repeated_slow_dns_lookups_stay_bounded(monkeypatch):
+    release = threading.Event()
+    lock = threading.Lock()
+    started = 0
+    finished = 0
+
+    def slow_getaddrinfo(*_args, **_kwargs):
+        nonlocal started, finished
+        with lock:
+            started += 1
+        release.wait(timeout=2.0)
+        with lock:
+            finished += 1
+        return []
+
+    monkeypatch.setattr("socket.getaddrinfo", slow_getaddrinfo)
+    try:
+        results = [
+            fetch_article(
+                f"https://slow-{i}.example.com/news",
+                timeout_s=0.02,
+                http_get=lambda _url, **_kw: _FakeResponse(text=""),
+            )
+            for i in range(12)
+        ]
+        assert all(not r.ok for r in results)
+        assert all("DNS" in (r.error or "") for r in results)
+        assert started <= _DNS_MAX_WORKERS
+    finally:
+        release.set()
+        deadline = time.monotonic() + 2.0
+        while finished < started and time.monotonic() < deadline:
+            time.sleep(0.01)

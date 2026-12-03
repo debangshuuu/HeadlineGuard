@@ -6,14 +6,17 @@ import html as html_lib
 import ipaddress
 import re
 import socket
-from collections.abc import Callable
+import threading
+from collections.abc import Callable, Iterator
 from concurrent.futures import ThreadPoolExecutor
 from concurrent.futures import TimeoutError as FuturesTimeoutError
+from contextlib import contextmanager
 from typing import Any
 from urllib.parse import urljoin, urlparse
 
 import requests
 import trafilatura
+import urllib3.util.connection as urllib3_conn
 
 from headlineguard.models import ArticleResult
 
@@ -26,6 +29,18 @@ _REDIRECT_STATUSES = frozenset({301, 302, 303, 307, 308})
 _MAX_REDIRECTS = 5
 _DEFAULT_MAX_BYTES = 1_000_000
 _CHUNK_SIZE = 65_536
+
+_DNS_MAX_WORKERS = 4
+_DNS_EXECUTOR = ThreadPoolExecutor(
+    max_workers=_DNS_MAX_WORKERS,
+    thread_name_prefix="hg-dns",
+)
+_DNS_SEMAPHORE = threading.BoundedSemaphore(_DNS_MAX_WORKERS)
+
+_PINNED_HOSTS = threading.local()
+_ORIG_CREATE_CONNECTION = urllib3_conn.create_connection
+_PATCH_LOCK = threading.Lock()
+_PATCH_INSTALLED = False
 
 
 def _extract_html_title(raw_html: str) -> str:
@@ -52,35 +67,46 @@ def _is_public_ip(raw_ip: str) -> bool:
     )
 
 
-def _default_host_resolver(hostname: str, *, timeout_s: float = 10.0) -> list[str]:
-    """Resolve ``hostname`` to IP strings within ``timeout_s`` seconds."""
-    executor = ThreadPoolExecutor(max_workers=1)
-    future = executor.submit(socket.getaddrinfo, hostname, None, 0, socket.SOCK_STREAM)
+def _run_getaddrinfo_and_release(hostname: str) -> list[str]:
+    """Run ``socket.getaddrinfo`` and release the semaphore slot when it finishes."""
     try:
-        infos = future.result(timeout=timeout_s)
-    except FuturesTimeoutError as exc:
-        future.cancel()
-        raise TimeoutError(f"DNS resolution timed out after {timeout_s}s") from exc
+        infos = socket.getaddrinfo(hostname, None, 0, socket.SOCK_STREAM)
+        return [str(info[4][0]) for info in infos if info[4]]
     finally:
-        # Do not wait for a stuck getaddrinfo() call to finish on shutdown.
-        executor.shutdown(wait=False, cancel_futures=True)
-    return [str(info[4][0]) for info in infos if info[4]]
+        _DNS_SEMAPHORE.release()
 
 
-def _validate_public_url(
+def _default_host_resolver(hostname: str, *, timeout_s: float = 10.0) -> list[str]:
+    """Resolve ``hostname`` to IP strings using a bounded worker pool and deadline."""
+    if not _DNS_SEMAPHORE.acquire(timeout=timeout_s):
+        raise TimeoutError("DNS resolver busy: too many stalled lookups")
+
+    try:
+        future = _DNS_EXECUTOR.submit(_run_getaddrinfo_and_release, hostname)
+    except Exception:
+        _DNS_SEMAPHORE.release()
+        raise
+
+    try:
+        return future.result(timeout=timeout_s)
+    except FuturesTimeoutError as exc:
+        raise TimeoutError(f"DNS resolution timed out after {timeout_s}s") from exc
+
+
+def _resolve_and_validate_public_url(
     url: str,
     *,
     resolver: HostResolver | None = None,
     timeout_s: float = 10.0,
-) -> str | None:
-    """Validate that ``url`` is HTTP/HTTPS and resolves only to public IPs."""
+) -> tuple[str | None, str | None, list[str]]:
+    """Validate ``url`` is HTTP/HTTPS and return ``(error, hostname, vetted_ips)``."""
     parsed = urlparse(url)
     if parsed.scheme not in ("http", "https") or not parsed.netloc:
-        return "Invalid HTTP/HTTPS URL"
+        return "Invalid HTTP/HTTPS URL", None, []
 
     hostname = parsed.hostname
     if not hostname:
-        return "Invalid HTTP/HTTPS URL"
+        return "Invalid HTTP/HTTPS URL", None, []
 
     try:
         ipaddress.ip_address(hostname)
@@ -92,17 +118,94 @@ def _validate_public_url(
                 else _default_host_resolver(hostname, timeout_s=timeout_s)
             )
         except OSError as exc:
-            return f"Could not resolve host '{hostname}': {exc}"
+            return f"Could not resolve host '{hostname}': {exc}", hostname, []
         if not ips:
-            return f"Could not resolve host '{hostname}'"
+            return f"Could not resolve host '{hostname}'", hostname, []
     else:
         ips = [hostname]
 
     for ip in ips:
         if not _is_public_ip(ip):
-            return f"Blocked non-public destination: {hostname}"
+            return f"Blocked non-public destination: {hostname}", hostname, []
 
-    return None
+    return None, hostname, ips
+
+
+def _connect_to_vetted_ips(
+    vetted_ips: list[str],
+    port: int,
+    timeout: Any,
+    source_address: tuple[str, int] | None,
+    socket_options: Any,
+) -> socket.socket:
+    """Open a TCP socket directly to one of ``vetted_ips`` without re-resolving DNS."""
+    last_err: OSError | None = None
+    for ip_str in vetted_ips:
+        ip_obj = ipaddress.ip_address(ip_str)
+        family = socket.AF_INET6 if ip_obj.version == 6 else socket.AF_INET
+        sock: socket.socket | None = None
+        try:
+            sock = socket.socket(family, socket.SOCK_STREAM)
+            if socket_options:
+                for opt in socket_options:
+                    sock.setsockopt(*opt)
+            if isinstance(timeout, (int, float)):
+                sock.settimeout(timeout)
+            if source_address is not None:
+                sock.bind(source_address)
+            sock.connect((ip_str, port))
+            return sock
+        except OSError as exc:
+            last_err = exc
+            if sock is not None:
+                sock.close()
+    if last_err is not None:
+        raise last_err
+    raise OSError("No vetted IP addresses available")
+
+
+def _pinned_create_connection(
+    address: tuple[str, int],
+    timeout: Any = urllib3_conn._DEFAULT_TIMEOUT,
+    source_address: tuple[str, int] | None = None,
+    socket_options: Any = None,
+) -> socket.socket:
+    host, port = address
+    mapping: dict[str, list[str]] | None = getattr(_PINNED_HOSTS, "mapping", None)
+    if mapping is not None:
+        vetted_ips = mapping.get(host.lower())
+        if vetted_ips is not None:
+            return _connect_to_vetted_ips(
+                vetted_ips, port, timeout, source_address, socket_options
+            )
+    return _ORIG_CREATE_CONNECTION(
+        address,
+        timeout=timeout,
+        source_address=source_address,
+        socket_options=socket_options,
+    )
+
+
+def _ensure_pinned_connection_hook() -> None:
+    global _PATCH_INSTALLED
+    if _PATCH_INSTALLED:
+        return
+    with _PATCH_LOCK:
+        if not _PATCH_INSTALLED:
+            urllib3_conn.create_connection = _pinned_create_connection
+            _PATCH_INSTALLED = True
+
+
+@contextmanager
+def _pin_host_ips(hostname: str, vetted_ips: list[str]) -> Iterator[None]:
+    """Bind ``hostname`` to ``vetted_ips`` on the current thread for urllib3."""
+    _ensure_pinned_connection_hook()
+    prev = getattr(_PINNED_HOSTS, "mapping", None)
+    _PINNED_HOSTS.mapping = {hostname.lower(): list(vetted_ips)}
+    try:
+        yield
+    finally:
+        _PINNED_HOSTS.mapping = prev
 
 
 def _read_limited_html(response: Any, max_bytes: int) -> str:
@@ -153,22 +256,27 @@ def fetch_article(
     current_url = cleaned_url
     response: Any = None
     for _ in range(_MAX_REDIRECTS + 1):
-        error = _validate_public_url(
+        error, hostname, vetted_ips = _resolve_and_validate_public_url(
             current_url,
             resolver=host_resolver,
             timeout_s=timeout_s,
         )
-        if error is not None:
-            return ArticleResult(url=cleaned_url, ok=False, error=error)
+        if error is not None or hostname is None:
+            return ArticleResult(
+                url=cleaned_url,
+                ok=False,
+                error=error or "Invalid HTTP/HTTPS URL",
+            )
 
         try:
-            response = getter(
-                current_url,
-                timeout=timeout_s,
-                headers=_DEFAULT_HEADERS,
-                allow_redirects=False,
-                stream=True,
-            )
+            with _pin_host_ips(hostname, vetted_ips):
+                response = getter(
+                    current_url,
+                    timeout=timeout_s,
+                    headers=_DEFAULT_HEADERS,
+                    allow_redirects=False,
+                    stream=True,
+                )
         except Exception as exc:
             return ArticleResult(
                 url=cleaned_url,
