@@ -119,16 +119,35 @@ class ListingIndex:
                 )
         return rows
 
+    def _find_row(
+        self,
+        ticker: str,
+        exchange: str | None = None,
+    ) -> _IndexedListing | None:
+        rows = self._by_symbol.get(ticker.strip().upper())
+        if not rows:
+            return None
+        if exchange is None:
+            return rows[0]
+        target_exchange = exchange.strip().upper()
+        for row in rows:
+            if row.exchange == target_exchange:
+                return row
+        return None
+
     def exists(self, ticker: str) -> bool:
         """Return True if ``ticker`` exists in the listing index."""
         return ticker.strip().upper() in self._by_symbol
 
-    def get(self, ticker: str) -> ListingMatch | None:
-        """Return the primary ``ListingMatch`` for ``ticker``, or ``None``."""
-        rows = self._by_symbol.get(ticker.strip().upper())
-        if not rows:
+    def get(
+        self,
+        ticker: str,
+        exchange: str | None = None,
+    ) -> ListingMatch | None:
+        """Return the ``ListingMatch`` for ``ticker`` (and optional ``exchange``)."""
+        row = self._find_row(ticker, exchange)
+        if row is None:
             return None
-        row = rows[0]
         return ListingMatch(
             symbol=row.symbol,
             company_name=row.company_name,
@@ -137,23 +156,25 @@ class ListingIndex:
             score=100.0,
         )
 
-    def name_matches(self, ticker: str, company_name: str) -> bool:
-        """Return True if ``company_name`` matches the listing for ``ticker``."""
-        rows = self._by_symbol.get(ticker.strip().upper())
-        if not rows:
+    def name_matches(
+        self,
+        ticker: str,
+        company_name: str,
+        exchange: str | None = None,
+    ) -> bool:
+        """Return True if ``company_name`` matches the same listing record as ``get()``."""
+        row = self._find_row(ticker, exchange)
+        if row is None:
             return False
         query_clean = _clean_text(company_name)
         query_norm = normalize_company_name(company_name)
         if not query_clean:
             return False
-        for row in rows:
-            if query_clean == row.clean_name:
-                return True
-            if query_norm and query_norm == row.normalized_name:
-                return True
-            if query_norm and fuzz.WRatio(query_norm, row.normalized_name) >= 85.0:
-                return True
-        return False
+        if query_clean == row.clean_name:
+            return True
+        if query_norm and query_norm == row.normalized_name:
+            return True
+        return bool(query_norm and fuzz.WRatio(query_norm, row.normalized_name) >= 85.0)
 
     def search(
         self,

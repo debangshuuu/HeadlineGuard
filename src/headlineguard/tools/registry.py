@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import logging
 from collections.abc import Callable
 from typing import Any
 
@@ -13,6 +14,8 @@ from headlineguard.tools.listings import ListingIndex
 from headlineguard.tools.memory import MemoryStore
 from headlineguard.tools.search import search_web
 from headlineguard.tools.toolbox import ToolBox as BaseToolBox
+
+logger = logging.getLogger(__name__)
 
 
 class ToolBox:
@@ -86,9 +89,12 @@ class ToolBox:
                 return {"error": f"Offline cache miss for {tool_name}"}
 
         payload = live_fn()
-        # Cache successful results so subsequent cached/offline runs can replay them.
+        # Cache persistence is best-effort so a disk error never discards a valid tool result.
         if not payload.get("error") and payload.get("ok", True) is not False:
-            self.cache.set(tool_name, cache_args, payload)
+            try:
+                self.cache.set(tool_name, cache_args, payload)
+            except OSError as exc:
+                logger.warning("Failed to write tool cache for %s: %s", tool_name, exc)
         return payload
 
     def _handle_search_web(self, args: dict[str, Any]) -> dict[str, Any]:
