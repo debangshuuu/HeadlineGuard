@@ -1,5 +1,7 @@
 """Tests for headlineguard.tools.article."""
 
+import threading
+
 import pytest
 import requests
 
@@ -267,3 +269,31 @@ def test_fetch_article_rejects_oversized_response_before_extraction(monkeypatch)
     assert "exceeds 100 bytes" in (r_stream.error or "")
     assert stream_too_big.chunks_read == 2
     assert stream_too_big.closed is True
+
+
+def test_fetch_article_times_out_on_slow_dns(monkeypatch):
+    release = threading.Event()
+    called_http = False
+
+    def slow_getaddrinfo(*_args, **_kwargs):
+        release.wait(timeout=2.0)
+        return []
+
+    def fake_get(_url, **_kw):
+        nonlocal called_http
+        called_http = True
+        return _FakeResponse(text="<html></html>")
+
+    monkeypatch.setattr("socket.getaddrinfo", slow_getaddrinfo)
+    try:
+        result = fetch_article(
+            "https://slow-dns.example.com/news",
+            timeout_s=0.05,
+            http_get=fake_get,
+        )
+    finally:
+        release.set()
+
+    assert called_http is False
+    assert result.ok is False
+    assert "DNS resolution timed out" in (result.error or "")

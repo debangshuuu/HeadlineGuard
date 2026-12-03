@@ -7,6 +7,8 @@ import ipaddress
 import re
 import socket
 from collections.abc import Callable
+from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import TimeoutError as FuturesTimeoutError
 from typing import Any
 from urllib.parse import urljoin, urlparse
 
@@ -50,9 +52,18 @@ def _is_public_ip(raw_ip: str) -> bool:
     )
 
 
-def _default_host_resolver(hostname: str) -> list[str]:
-    """Resolve ``hostname`` to a list of IP address strings."""
-    infos = socket.getaddrinfo(hostname, None, type=socket.SOCK_STREAM)
+def _default_host_resolver(hostname: str, *, timeout_s: float = 10.0) -> list[str]:
+    """Resolve ``hostname`` to IP strings within ``timeout_s`` seconds."""
+    executor = ThreadPoolExecutor(max_workers=1)
+    future = executor.submit(socket.getaddrinfo, hostname, None, 0, socket.SOCK_STREAM)
+    try:
+        infos = future.result(timeout=timeout_s)
+    except FuturesTimeoutError as exc:
+        future.cancel()
+        raise TimeoutError(f"DNS resolution timed out after {timeout_s}s") from exc
+    finally:
+        # Do not wait for a stuck getaddrinfo() call to finish on shutdown.
+        executor.shutdown(wait=False, cancel_futures=True)
     return [str(info[4][0]) for info in infos if info[4]]
 
 
@@ -60,6 +71,7 @@ def _validate_public_url(
     url: str,
     *,
     resolver: HostResolver | None = None,
+    timeout_s: float = 10.0,
 ) -> str | None:
     """Validate that ``url`` is HTTP/HTTPS and resolves only to public IPs."""
     parsed = urlparse(url)
@@ -73,9 +85,12 @@ def _validate_public_url(
     try:
         ipaddress.ip_address(hostname)
     except ValueError:
-        resolve = resolver if resolver is not None else _default_host_resolver
         try:
-            ips = resolve(hostname)
+            ips = (
+                resolver(hostname)
+                if resolver is not None
+                else _default_host_resolver(hostname, timeout_s=timeout_s)
+            )
         except OSError as exc:
             return f"Could not resolve host '{hostname}': {exc}"
         if not ips:
@@ -138,7 +153,11 @@ def fetch_article(
     current_url = cleaned_url
     response: Any = None
     for _ in range(_MAX_REDIRECTS + 1):
-        error = _validate_public_url(current_url, resolver=host_resolver)
+        error = _validate_public_url(
+            current_url,
+            resolver=host_resolver,
+            timeout_s=timeout_s,
+        )
         if error is not None:
             return ArticleResult(url=cleaned_url, ok=False, error=error)
 
