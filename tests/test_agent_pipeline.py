@@ -342,7 +342,6 @@ def test_ambiguous_entity_skips_review_and_voting(context):
     context["reviewer"].assert_not_called()
     context["voting"].assert_not_called()
 
-
 def test_reviewer_disabled_configuration(context):
     install_successful_run(context)
 
@@ -351,12 +350,18 @@ def test_reviewer_disabled_configuration(context):
         use_reviewer=False,
     )
 
-    assert decision.status == "signal"
+    assert decision.status == "held"
+    assert decision.reason_code == "REVIEWER_DISABLED"
+    assert decision.paper_action is None
+
     assert decision.review is None
     assert decision.review_rounds == 0
-
     assert decision.config["use_reviewer"] is False
 
+    # Sentiment remains available for evaluation.
+    assert decision.vote is not None
+
+    context["voting"].assert_called_once()
     context["reviewer"].assert_not_called()
     context["memory"].remember.assert_not_called()
 

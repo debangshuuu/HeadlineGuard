@@ -653,12 +653,12 @@ def process_headline(
         # 8. Run sentiment voting only when appropriate.
 
         reviewer_approved = (
-            not use_reviewer
-            or (
-                review_result is not None
-                and review_result.verdict == "pass"
-            )
+            use_reviewer
+            and review_result is not None
+            and review_result.verdict == "pass"
         )
+
+        evaluation_only = not use_reviewer
 
         if (
             verdict.outcome == "resolved"
@@ -666,7 +666,7 @@ def process_headline(
             and identity_verified
             and verdict.confidence
             >= settings.min_confidence
-            and reviewer_approved
+            and (reviewer_approved or evaluation_only)
         ):
             stage = "voting"
 
