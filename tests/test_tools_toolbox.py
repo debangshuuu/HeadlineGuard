@@ -102,3 +102,36 @@ def test_toolbox_register_rejects_unknown_tool():
     box = ToolBox()
     with pytest.raises(ValueError, match="Unknown tool"):
         box.register("not_a_tool", lambda args: {})
+
+
+def test_toolbox_preserves_reused_handler_result_cache_hit():
+    shared = {"matches": [], "_cache_hit": True}
+    box = ToolBox({"lookup_listing": lambda _args: shared})
+
+    first_payload, first_record = box.call("lookup_listing", {"query": "Infosys"}, step=1)
+    second_payload, second_record = box.call("lookup_listing", {"query": "Infosys"}, step=2)
+
+    assert first_record.cache_hit is True
+    assert second_record.cache_hit is True
+    assert "_cache_hit" not in first_payload
+    assert "_cache_hit" not in second_payload
+    assert shared["_cache_hit"] is True
+
+
+def test_toolbox_rejects_unexpected_keys_without_invoking_handler():
+    called = False
+
+    def handler(_args):
+        nonlocal called
+        called = True
+        return {"matches": []}
+
+    box = ToolBox({"lookup_listing": handler})
+    payload, record = box.call(
+        "lookup_listing", {"query": "Infosys", "extra": True}, step=1
+    )
+
+    assert called is False
+    assert record.ok is False
+    assert "unexpected argument" in payload["error"]
+    assert "extra" in payload["error"]

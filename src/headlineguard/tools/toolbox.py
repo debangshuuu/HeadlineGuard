@@ -165,10 +165,11 @@ class ToolBox:
             payload = {"error": f"Tool {name} returned non-dict result"}
             return self._finish(name, safe_args, step, start, payload, ok=False)
 
-        cache_hit = bool(raw_result.pop("_cache_hit", False))
-        ok = not bool(raw_result.get("error")) and raw_result.get("ok", True) is not False
+        result = dict(raw_result)
+        cache_hit = bool(result.pop("_cache_hit", False))
+        ok = not bool(result.get("error")) and result.get("ok", True) is not False
         return self._finish(
-            name, safe_args, step, start, raw_result, ok=ok, cache_hit=cache_hit
+            name, safe_args, step, start, result, ok=ok, cache_hit=cache_hit
         )
 
     def _validate_call(self, name: str, args: Any) -> str | None:
@@ -179,6 +180,9 @@ class ToolBox:
         if not isinstance(args, dict):
             return f"Tool {name} arguments must be a JSON object"
         req_key = _REQUIRED_STRING_ARG[name]
+        extra_keys = sorted(key for key in args if key != req_key)
+        if extra_keys:
+            return f"Tool {name} got unexpected argument(s): {', '.join(extra_keys)}"
         value = args.get(req_key)
         if not isinstance(value, str) or not value.strip():
             return f"Tool {name} requires a non-empty string '{req_key}'"
