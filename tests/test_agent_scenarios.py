@@ -506,3 +506,16 @@ def test_inconsistent_individual_votes_prevent_signal(
     assert decision.status == "held"
     assert decision.reason_code == "NO_VOTE_MAJORITY"
     assert decision.paper_action is None
+
+def test_reviewer_disabled_prevents_signal(context):
+    install_successful_run(context)
+
+    decision = run_pipeline(
+        context,
+        use_reviewer=False,
+    )
+
+    assert decision.status == "held"
+    assert decision.reason_code == "REVIEWER_DISABLED"
+    assert decision.paper_action is None
+    assert decision.review is None
