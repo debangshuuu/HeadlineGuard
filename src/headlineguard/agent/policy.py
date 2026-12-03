@@ -1,5 +1,5 @@
 
-from typing import Protocol
+from typing import Literal, Protocol
 
 from headlineguard.config import Settings
 from headlineguard.models import (
@@ -85,15 +85,19 @@ def decide(
     settings: Settings,
     budget_exhausted: bool,
     use_reviewer: bool,
+    exhaustion_reason: Literal[
+        "tool_budget",
+        "turn_limit",
+        "both",
+    ] | None = None,
 ) -> tuple[Status, str, str, str | None]:
-    """Apply ordered decision rules to a resolved headline."""
 
     entity = (
         verdict.company_name
         or extraction.primary_company_mention
         or "Unknown entity"
     )
-
+    
     def hold(
         code: str,
         reason: str,
@@ -126,12 +130,30 @@ def decide(
             "between possible entities.",
         )
 
+
     if verdict.outcome == "unresolved":
-        if budget_exhausted:
+        if exhaustion_reason == "turn_limit":
+            return hold(
+                "TURN_LIMIT_EXHAUSTED",
+                "The resolver turn limit expired before "
+                "the entity could be resolved.",
+            )
+
+        if exhaustion_reason == "both":
             return hold(
                 "TOOL_BUDGET_EXHAUSTED",
-                "The execution budget expired before "
-                "the entity could be resolved.",
+                "Both the investigation tool budget and "
+                "resolver turn limit were exhausted.",
+            )
+
+        if (
+            exhaustion_reason == "tool_budget"
+            or budget_exhausted
+        ):
+            return hold(
+                "TOOL_BUDGET_EXHAUSTED",
+                "The investigation tool budget expired "
+                "before the entity could be resolved.",
             )
 
         return hold(
@@ -199,19 +221,25 @@ def decide(
 
     # 5. Independent reviewer
 
-    if use_reviewer:
-        if review is None:
-            return hold(
-                "REVIEWER_ERROR",
-                "The required reviewer result is unavailable.",
-            )
+    if not use_reviewer:
+        return hold(
+            "REVIEWER_DISABLED",
+            "Independent review is disabled for evaluation. "
+            "A simulated signal requires reviewer approval.",
+        )
 
-        if review.verdict == "fail":
-            return hold(
-                "REVIEW_FAILED",
-                "The independent reviewer rejected "
-                "the agent verdict.",
-            )
+    if review is None:
+        return hold(
+            "REVIEWER_ERROR",
+            "The required reviewer result is unavailable.",
+        )
+
+    if review.verdict != "pass":
+        return hold(
+            "REVIEW_FAILED",
+            "The independent reviewer rejected "
+            "the agent verdict.",
+        )
 
     # 6. Sentiment voting
 

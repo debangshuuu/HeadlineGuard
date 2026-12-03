@@ -264,13 +264,13 @@ def test_missing_reviewer_result(context):
 
 
 def test_reviewer_disabled(context):
-    context["review"] = None
     context["use_reviewer"] = False
+    context["review"] = None
 
-    status, code, _, _ = decide(**context)
-
-    assert status == "signal"
-    assert code == "SIGNAL_OK"
+    assert_held(
+        decide(**context),
+        "REVIEWER_DISABLED",
+    )
 
 
 def test_missing_vote(context):
@@ -633,6 +633,63 @@ def test_valid_single_voter_configuration(context):
         ],
         needs_review=False,
     )
+
+    status, code, _, _ = decide(**context)
+
+    assert status == "signal"
+    assert code == "SIGNAL_OK"
+
+@pytest.mark.parametrize(
+    "exhaustion_reason, budget_exhausted, expected_code",
+    [
+        (
+            "turn_limit",
+            True,
+            "TURN_LIMIT_EXHAUSTED",
+        ),
+        (
+            "tool_budget",
+            True,
+            "TOOL_BUDGET_EXHAUSTED",
+        ),
+        (
+            "both",
+            True,
+            "TOOL_BUDGET_EXHAUSTED",
+        ),
+        (
+            None,
+            False,
+            "UNRESOLVED",
+        ),
+    ],
+)
+def test_execution_exhaustion_reason_mapping(
+    context,
+    exhaustion_reason,
+    budget_exhausted,
+    expected_code,
+):
+    context["verdict"] = (
+        context["verdict"].model_copy(
+            update={"outcome": "unresolved"}
+        )
+    )
+
+    context["budget_exhausted"] = budget_exhausted
+    context["exhaustion_reason"] = exhaustion_reason
+
+    assert_held(
+        decide(**context),
+        expected_code,
+    )
+
+
+def test_valid_verdict_at_turn_limit_is_preserved(
+    context,
+):
+    context["budget_exhausted"] = True
+    context["exhaustion_reason"] = "turn_limit"
 
     status, code, _, _ = decide(**context)
 
