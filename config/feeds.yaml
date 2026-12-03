@@ -1,0 +1,16 @@
+feeds:
+  - name: Economic Times Markets
+    url: https://economictimes.indiatimes.com/markets/rssfeeds/1977021501.cms
+    enabled: true
+  - name: Economic Times Stocks
+    url: https://economictimes.indiatimes.com/markets/stocks/rssfeeds/2146842.cms
+    enabled: true
+  - name: Moneycontrol Latest News
+    url: https://www.moneycontrol.com/rss/latestnews.xml
+    enabled: true
+  - name: LiveMint Markets
+    url: https://www.livemint.com/rss/markets
+    enabled: true
+  - name: Business Standard Markets
+    url: https://www.business-standard.com/rss/markets-106.rss
+    enabled: true
