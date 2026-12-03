@@ -95,8 +95,8 @@ def _fetch_feed_xml(
     max_bytes: int,
     http_get: HttpGet | None,
     host_resolver: HostResolver | None,
-) -> str:
-    """Fetch RSS/Atom XML from a vetted public URL."""
+) -> tuple[str, str]:
+    """Fetch RSS/Atom XML from a vetted public URL and return ``(xml, final_url)``."""
     cleaned_url = url.strip()
     getter = http_get if http_get is not None else _default_http_get
     current_url = cleaned_url
@@ -135,7 +135,7 @@ def _fetch_feed_xml(
 
     try:
         response.raise_for_status()
-        return _read_limited_html(response, max_bytes)
+        return _read_limited_html(response, max_bytes), current_url
     finally:
         close_fn = getattr(response, "close", None)
         if callable(close_fn):
@@ -156,7 +156,7 @@ def fetch_feed(
     if limit <= 0:
         return []
 
-    xml_text = _fetch_feed_xml(
+    xml_text, final_url = _fetch_feed_xml(
         url,
         timeout_s=timeout_s,
         max_bytes=max_bytes,
@@ -177,7 +177,8 @@ def fetch_feed(
         if not title:
             continue
 
-        link = str(entry.get("link") or "").strip() or None
+        raw_link = str(entry.get("link") or "").strip()
+        link = urljoin(final_url, raw_link) if raw_link else None
         summary = _clean_html_text(entry.get("summary") or entry.get("description"))
         published = _parse_published(entry)
 

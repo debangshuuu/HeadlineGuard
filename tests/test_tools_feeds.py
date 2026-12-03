@@ -144,3 +144,32 @@ feeds:
         "Maruti Suzuki monthly sales rise",
     ]
     assert items[0].source == "Working Feed 1"
+
+
+def test_fetch_feed_resolves_relative_entry_links_after_redirect():
+    atom_xml = """<?xml version="1.0" encoding="utf-8"?>
+<feed xmlns="http://www.w3.org/2005/Atom">
+  <title>Markets</title>
+  <entry>
+    <title>Reliance expands retail</title>
+    <link href="/markets/story"/>
+    <summary>Retail expansion update.</summary>
+  </entry>
+</feed>
+"""
+
+    def fake_get(url, **_kw):
+        if url == "https://example.com/old-feed.xml":
+            return _FakeResponse(
+                status_code=301,
+                headers={"Location": "https://news.example.com/feed.xml"},
+            )
+        return _FakeResponse(text=atom_xml)
+
+    headlines = fetch_feed(
+        "https://example.com/old-feed.xml",
+        http_get=fake_get,
+        host_resolver=PUBLIC_RESOLVER,
+    )
+    assert len(headlines) == 1
+    assert headlines[0].link == "https://news.example.com/markets/story"
