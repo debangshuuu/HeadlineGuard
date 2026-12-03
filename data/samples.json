@@ -1,0 +1,38 @@
+[
+  {
+    "label": "Clear Listed (Positive)",
+    "title": "Infosys wins major multi-year cloud transformation contract",
+    "summary": "Infosys Limited announced a strategic cloud and AI modernization deal with a European enterprise client.",
+    "source": "sample"
+  },
+  {
+    "label": "Unlisted Name Collision (Parle Agro)",
+    "title": "Parle Agro launches a new beverage campaign for Frooti",
+    "summary": "The privately held beverage maker unveiled a nationwide summer marketing campaign.",
+    "source": "sample"
+  },
+  {
+    "label": "Person Name Collision (Anne Hathaway)",
+    "title": "Anne Hathaway stars in upcoming Wall Street drama",
+    "summary": "The actress leads the cast of a new film about financial markets.",
+    "source": "sample"
+  },
+  {
+    "label": "Clear Listed (Mixed Sentiment)",
+    "title": "Maruti Suzuki increases monthly sales as exports soften",
+    "summary": "Domestic passenger vehicle volumes rose while export shipments declined compared to last year.",
+    "source": "sample"
+  },
+  {
+    "label": "Non-Company Regulator (RBI)",
+    "title": "RBI announces adjustments to banking liquidity rules",
+    "summary": "The Reserve Bank of India updated liquidity management guidelines following its policy review.",
+    "source": "sample"
+  },
+  {
+    "label": "Ambiguous Entity (Hathaway)",
+    "title": "Hathaway Industries signs new regional distribution agreement",
+    "summary": "The organization announced a regional distribution partnership.",
+    "source": "sample"
+  }
+]
