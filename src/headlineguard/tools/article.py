@@ -240,6 +240,13 @@ def _read_limited_html(response: Any, max_bytes: int) -> str:
     return raw_text
 
 
+def _default_http_get(url: str, **kwargs: Any) -> requests.Response:
+    """Issue a GET request without reading proxy settings from the environment."""
+    with requests.Session() as session:
+        session.trust_env = False
+        return session.get(url, **kwargs)
+
+
 def fetch_article(
     url: str,
     *,
@@ -251,7 +258,7 @@ def fetch_article(
 ) -> ArticleResult:
     """Fetch ``url`` from a public destination and extract its title and text."""
     cleaned_url = url.strip()
-    getter = http_get if http_get is not None else requests.get
+    getter = http_get if http_get is not None else _default_http_get
 
     current_url = cleaned_url
     response: Any = None

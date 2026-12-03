@@ -364,6 +364,68 @@ def test_fetch_article_pins_vetted_ip_against_dns_rebinding(monkeypatch):
     assert result.title == "Pinned"
 
 
+def test_fetch_article_ignores_environment_proxies(monkeypatch):
+    monkeypatch.setenv("HTTP_PROXY", "http://127.0.0.1:9999")
+    monkeypatch.setenv("HTTPS_PROXY", "http://127.0.0.1:9999")
+    monkeypatch.setenv("ALL_PROXY", "http://127.0.0.1:9999")
+
+    connected_addresses = []
+    client_sock, server_sock = socket.socketpair()
+    body = (
+        b"<html><head><title>Direct</title></head>"
+        b"<body><article><p>Bypassed env proxy.</p></article></body></html>"
+    )
+    http_response = (
+        b"HTTP/1.1 200 OK\r\n"
+        b"Content-Type: text/html; charset=utf-8\r\n"
+        + f"Content-Length: {len(body)}\r\n".encode("ascii")
+        + b"Connection: close\r\n\r\n"
+        + body
+    )
+
+    def serve_once():
+        with server_sock:
+            server_sock.settimeout(2.0)
+            buf = bytearray()
+            while b"\r\n\r\n" not in buf:
+                chunk = server_sock.recv(4096)
+                if not chunk:
+                    break
+                buf.extend(chunk)
+            server_sock.sendall(http_response)
+
+    server_thread = threading.Thread(target=serve_once, daemon=True)
+    server_thread.start()
+
+    class _DirectFakeSocket:
+        def __init__(self, *_args, **_kwargs):
+            self._sock = client_sock
+
+        def setsockopt(self, *_args, **_kwargs):
+            return None
+
+        def connect(self, address):
+            connected_addresses.append(address)
+
+        def __getattr__(self, name):
+            return getattr(self._sock, name)
+
+    monkeypatch.setattr(
+        "socket.getaddrinfo",
+        lambda *_a, **_kw: [
+            (socket.AF_INET, socket.SOCK_STREAM, socket.IPPROTO_TCP, "", ("93.184.216.34", 0))
+        ],
+    )
+    monkeypatch.setattr("socket.socket", _DirectFakeSocket)
+
+    result = fetch_article("http://direct.example.com/story", timeout_s=2.0)
+    server_thread.join(timeout=2.0)
+
+    assert connected_addresses == [("93.184.216.34", 80)]
+    assert result.ok is True
+    assert result.title == "Direct"
+
+
 def test_repeated_slow_dns_lookups_stay_bounded(monkeypatch):
     release = threading.Event()
     lock = threading.Lock()
