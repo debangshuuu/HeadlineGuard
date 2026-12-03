@@ -221,19 +221,25 @@ def decide(
 
     # 5. Independent reviewer
 
-    if use_reviewer:
-        if review is None:
-            return hold(
-                "REVIEWER_ERROR",
-                "The required reviewer result is unavailable.",
-            )
+    if not use_reviewer:
+        return hold(
+            "REVIEWER_DISABLED",
+            "Independent review is disabled for evaluation. "
+            "A simulated signal requires reviewer approval.",
+        )
 
-        if review.verdict == "fail":
-            return hold(
-                "REVIEW_FAILED",
-                "The independent reviewer rejected "
-                "the agent verdict.",
-            )
+    if review is None:
+        return hold(
+            "REVIEWER_ERROR",
+            "The required reviewer result is unavailable.",
+        )
+
+    if review.verdict != "pass":
+        return hold(
+            "REVIEW_FAILED",
+            "The independent reviewer rejected "
+            "the agent verdict.",
+        )
 
     # 6. Sentiment voting
 

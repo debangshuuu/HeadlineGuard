@@ -264,13 +264,13 @@ def test_missing_reviewer_result(context):
 
 
 def test_reviewer_disabled(context):
-    context["review"] = None
     context["use_reviewer"] = False
+    context["review"] = None
 
-    status, code, _, _ = decide(**context)
-
-    assert status == "signal"
-    assert code == "SIGNAL_OK"
+    assert_held(
+        decide(**context),
+        "REVIEWER_DISABLED",
+    )
 
 
 def test_missing_vote(context):
