@@ -329,6 +329,10 @@ The --no-reviewer and --single-voter options are intended
 for experimental comparisons, not as improvements to the
 normal verification configuration.
 
+When independent review is disabled, sentiment
+classification remains available for evaluation.
+However, the investigation cannot produce a simulated
+signal or paper action.
 ## Testing
 
 

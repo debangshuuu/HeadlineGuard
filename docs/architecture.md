@@ -637,7 +637,7 @@ decision.
 | NON_DIRECTIONAL | Valid sentiment majority with a non-directional label |
 | EXTRACTION_ERROR | Extraction failed |
 | AGENT_ERROR | Unexpected operational failure |
-
+| REVIEWER_DISABLED | Independent review disabled for evaluation; simulated   signal prohibited |
 Held decisions never include a simulated paper action.
 
 All outputs are educational simulation records.
@@ -726,6 +726,11 @@ that prevented resolution.
 
 Neither evaluation option removes the deterministic
 listing, confidence or vote-consistency checks.
+
+Reviewer-disabled investigations may perform sentiment
+classification for controlled evaluation but cannot
+produce simulated signals or paper actions.
+Independent reviewer approval is mandatory for signals.
 
 ## 16. Events and Observability
 
