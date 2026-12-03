@@ -2,10 +2,19 @@
 
 from __future__ import annotations
 
+import logging
 import sys
 from pathlib import Path
 
 import streamlit as st
+
+logger = logging.getLogger(__name__)
+
+_SIMULATION_DISCLAIMER = (
+    "Academic Simulation Notice: HeadlineGuard outputs are simulated paper-trade "
+    "signals for research and coursework evaluation only. They are not financial "
+    "advice or actionable investment recommendations."
+)
 
 _REPO_ROOT = Path(__file__).resolve().parents[1]
 if str(_REPO_ROOT) not in sys.path:
@@ -28,8 +37,11 @@ def _render_sidebar(settings: Settings) -> None:
     try:
         settings.validate_for_live()
         st.sidebar.success("Live LLM config ready")
-    except ValueError as exc:
-        st.sidebar.warning(str(exc))
+    except ValueError:
+        logger.warning("Live LLM configuration is incomplete.")
+        st.sidebar.warning(
+            "Live LLM configuration is incomplete. Check your .env settings."
+        )
 
     st.sidebar.markdown(
         f"- **Tool mode:** `{settings.tool_mode}`\n"
@@ -41,8 +53,9 @@ def _render_sidebar(settings: Settings) -> None:
     st.sidebar.subheader("Sample Headlines")
     try:
         samples = load_samples(_REPO_ROOT / "data" / "samples.json")
-    except (FileNotFoundError, ValueError) as exc:
-        st.sidebar.error(f"Could not load samples: {exc}")
+    except (FileNotFoundError, ValueError):
+        logger.exception("Could not load sample headlines.")
+        st.sidebar.error("Could not load sample headlines. Check application logs.")
         samples = []
 
     if samples:
@@ -65,8 +78,11 @@ def _render_sidebar(settings: Settings) -> None:
                     limit_per_feed=5,
                     settings=settings,
                 )
-            except Exception as exc:
-                st.sidebar.error(f"RSS fetch failed: {exc}")
+            except Exception:
+                logger.exception("RSS feed ingestion failed.")
+                st.sidebar.error(
+                    "RSS fetch failed. Check feed configuration or network logs."
+                )
 
     rss_items = st.session_state.get("rss_headlines") or []
     if rss_items:
@@ -84,8 +100,10 @@ def _render_sidebar(settings: Settings) -> None:
 def _render_decision(decision: Decision, row_id: int | None) -> None:
     if decision.status == "signal":
         st.success(
-            f"**SIGNAL: {decision.paper_action}** — {decision.reason_text}"
+            f"**SIMULATED PAPER-TRADE SIGNAL ({decision.paper_action})** — "
+            f"{decision.reason_text}"
         )
+        st.caption(_SIMULATION_DISCLAIMER)
     else:
         st.warning(
             f"**HELD ({decision.reason_code})** — {decision.reason_text}"
@@ -163,8 +181,9 @@ def main() -> None:
 
     st.title("HeadlineGuard Agent")
     st.caption(
-        "Verify which listed Indian company a headline truly concerns before acting on a signal."
+        "Verify which listed Indian company a headline truly concerns before logging a simulated signal."
     )
+    st.info(_SIMULATION_DISCLAIMER)
 
     with st.form("analyze_form"):
         title = st.text_input(
@@ -217,9 +236,12 @@ def main() -> None:
                     label=f"Completed: {decision.status.upper()} ({decision.reason_code})",
                     state="complete",
                 )
-            except Exception as exc:
+            except Exception:
+                logger.exception("Headline investigation failed.")
                 status_box.update(label="Investigation failed", state="error")
-                st.error(f"Error running agent: {exc}")
+                st.error(
+                    "Investigation failed due to an internal error. Check application logs for details."
+                )
                 return
 
         st.session_state["last_decision"] = decision

@@ -140,3 +140,81 @@ def test_streamlit_app_imports_cleanly():
     module = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(module)
     assert callable(module.main)
+
+
+def test_streamlit_ui_launches_and_completes_investigation(tmp_path, monkeypatch):
+    from streamlit.testing.v1 import AppTest
+
+    settings = Settings(
+        db_path=str(tmp_path / "ui.db"),
+        listings_path=str(REPO_ROOT / "data" / "listings.csv"),
+        cache_dir=str(tmp_path / "cache"),
+    )
+
+    def fake_process(headline, settings, on_event=None, **_kwargs):
+        if on_event is not None:
+            on_event(Event(type="extraction", data={"primary_company_mention": "Infosys", "topic": "deal"}))
+            on_event(Event(type="decision", data={"status": "signal", "reason_code": "SIGNAL_OK"}))
+        return Decision(
+            id="dec-ui-1",
+            run_id="run-ui-1",
+            headline=headline,
+            verdict=Verdict(
+                outcome="resolved",
+                company_name="Infosys Limited",
+                ticker="INFY",
+                exchange="NSE",
+                link_verified=True,
+                confidence=0.94,
+                rationale="Verified Infosys cloud contract.",
+                evidence_urls=["https://example.com/infy"],
+            ),
+            status="signal",
+            reason_code="SIGNAL_OK",
+            reason_text="Verified signal.",
+            paper_action="BUY",
+            created_at=datetime(2026, 12, 3, 12, 0, tzinfo=timezone.utc),
+        )
+
+    monkeypatch.setattr("headlineguard.config.get_settings", lambda: settings)
+    monkeypatch.setattr("app.helpers.process_headline", fake_process)
+
+    at = AppTest.from_file(str(REPO_ROOT / "app" / "streamlit_app.py"))
+    at.run()
+    assert not at.exception
+    assert any("Academic Simulation Notice" in el.value for el in at.info)
+
+    at.text_input(key="input_title").input("Infosys wins cloud deal")
+    submit_btn = next(b for b in at.button if b.label == "Run HeadlineGuard")
+    submit_btn.click().run()
+
+    assert not at.exception
+    assert any("SIMULATED PAPER-TRADE SIGNAL (BUY)" in el.value for el in at.success)
+    assert any(m.value == "NSE:INFY" for m in at.metric)
+
+
+def test_streamlit_ui_sanitizes_investigation_errors(tmp_path, monkeypatch):
+    from streamlit.testing.v1 import AppTest
+
+    settings = Settings(
+        db_path=str(tmp_path / "ui_err.db"),
+        listings_path=str(REPO_ROOT / "data" / "listings.csv"),
+        cache_dir=str(tmp_path / "cache"),
+    )
+
+    def boom(*_args, **_kwargs):
+        raise RuntimeError("Upstream 401 sk-secret-provider-key-xyz")
+
+    monkeypatch.setattr("headlineguard.config.get_settings", lambda: settings)
+    monkeypatch.setattr("app.helpers.process_headline", boom)
+
+    at = AppTest.from_file(str(REPO_ROOT / "app" / "streamlit_app.py"))
+    at.run()
+    at.text_input(key="input_title").input("Infosys wins cloud deal")
+    submit_btn = next(b for b in at.button if b.label == "Run HeadlineGuard")
+    submit_btn.click().run()
+
+    assert not at.exception
+    assert len(at.error) == 1
+    assert "internal error" in at.error[0].value
+    assert "sk-secret-provider-key-xyz" not in at.error[0].value
